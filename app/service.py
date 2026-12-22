@@ -1031,6 +1031,11 @@ class Service:
         if retry_on_other_account and not self._stop.is_set():
             self._pool.submit(self._run, task_id)
 
+    def clear_unknown_tasks(self, task_id: str | None = None) -> int:
+        # Serialize with the final status check and transition in resume().
+        with self._lock:
+            return self.store.clear_unknown_tasks(task_id)
+
     def resume(self, task_id: str) -> dict[str, Any]:
         """Resume queries for a confirmed upstream job; never repeat generation."""
         snapshot = self.store.task(task_id)

@@ -428,6 +428,12 @@ class Store:
         with self._lock, self._connect() as db:
             return db.execute("DELETE FROM tasks WHERE status IN ('succeeded','failed','expired')").rowcount
 
+    def clear_unknown_tasks(self, task_id: str | None = None) -> int:
+        # Keep task_idempotency entries so a late client retry cannot generate again.
+        with self._lock, self._connect() as db:
+            return db.execute("""DELETE FROM tasks WHERE status='submission_unknown'
+                                 AND (? IS NULL OR id=?)""", (task_id, task_id)).rowcount
+
     def model_costs(self) -> list[dict[str, Any]]:
         with self._connect() as db:
             rows = db.execute("""SELECT t.id,t.model,t.normalized_json,t.actual_cost,t.updated_at

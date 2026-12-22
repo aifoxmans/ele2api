@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from app.browser import BrowserError, BrowserRejected
 from app.client import AccountModelUnavailable, AccountQuotaRejected
 from app.service import Service
-from app.store import Store
+from app.store import IdempotencyConflict, Store
 
 
 class Queue:
@@ -981,6 +981,78 @@ def test_api_auth_not_accepted_header_and_idempotency(tmp_path, monkeypatch):
     assert main.store.account(account["id"], private=True)["cookie"] == "private"
     main.service.stop()
 
+def test_admin_clear_unknown_only_removes_selected_unresolved_records(service, sync_api):
+    path = "/api/tasks/submission-unknown"
+    request = {"model": "muse-image-2", "prompt": "bird"}
+    first = service.create(request, idempotency_key="clear-one")["id"]
+    store = service.store
+    store.update_task(first, {"status": "submission_unknown", "account_id": 1})
+    normalized = store.task(first)["normalized"]
+    kept = {"queued", "preparing", "submitted", "running", "succeeded", "failed", "expired"}
+    for status in [*kept, "submission_unknown"]:
+        store.create_task(status, request, normalized, idempotency_key=status)
+        store.update_task(status, {"status": status, "run_id": "job", "thread_id": "session"})
+    single = path + "?task_id=" + first
+    batch = path + "?all_accounts=true"
+    assert sync_api.delete(batch).status_code == 401
+    assert sync_api.delete(path, headers=SYNC_HEADERS).status_code == 422
+    assert sync_api.delete(single + "&all_accounts=true", headers=SYNC_HEADERS).status_code == 422
+    assert sync_api.delete(single, headers={"X-Api-Key": "generation-key"}).status_code == 401
+    assert sync_api.delete(single, headers=SYNC_HEADERS).json() == {"deleted": 1}
+    assert store.task(first) is None and store.unresolved_account_count(1) == 0
+    for task_id in [first, "", *kept]:
+        assert sync_api.delete(path, params={"task_id": task_id}, headers=SYNC_HEADERS).status_code == 409
+    assert store.task("submission_unknown")["run_id"] == "job"
+    assert sync_api.delete(batch, headers=SYNC_HEADERS).json() == {"deleted": 1}
+    assert sync_api.delete(batch, headers=SYNC_HEADERS).json() == {"deleted": 0}
+    assert {row["id"] for row in store.tasks()} == kept
+    for key in ("clear-one", "submission_unknown"):
+        with pytest.raises(IdempotencyConflict, match="cleared"):
+            service.create(request, idempotency_key=key)
+    assert len(service._pool.calls) == 1 and Client.submissions == 0
+
+
+def test_clear_during_history_lookup_does_not_restart_polling(service, monkeypatch):
+    class HistoryClient(Client):
+        def find_generation(self, task):
+            assert service.clear_unknown_tasks(task["id"]) == 1
+            return "confirmed", "session"
+
+    monkeypatch.setattr("app.service.EleClient", HistoryClient)
+    task_id = service.create({"model": "muse-image-2", "prompt": "bird"})["id"]
+    service.store.update_task(task_id, {"account_id": 1, "status": "submission_unknown",
+                                        "upstream_request": {"body": {"model_id": "muse-image-2"}}})
+    with pytest.raises(KeyError):
+        service.resume(task_id)
+    assert service.store.task(task_id) is None
+    assert len(service._pool.calls) == 1 and Client.submissions == 0
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="frontend cleanup contract requires Node")
+def test_cleanup_confirmation_and_single_task_scope():
+    source = (Path(__file__).parents[1] / "app/static/app.js").read_text(encoding="utf-8")
+    helpers = source[source.index("function setDetailBusy("):source.index('$("#clearUnknownTasks").addEventListener')]
+    script = r'''
+const assert = require("node:assert/strict");
+const calls = [], window = {confirm: () => false}, state = {detail: {id:"ele_1", status:"submission_unknown"}};
+const $ = () => ({close() {}}), toast = () => {}, refresh = async () => {};
+async function api(path, options) { calls.push([path, options.method]); return {deleted:1}; }
+HELPERS
+(async () => {
+  await clearUnknownTasks(null);
+  await clearUnknownTasks(state.detail);
+  window.confirm = () => true;
+  await clearUnknownTasks({id:"ele_2", status:"running"});
+  assert.equal(calls.length, 0);
+  await clearUnknownTasks(state.detail);
+  await clearUnknownTasks(null);
+  assert.deepEqual(calls, [["/api/tasks/submission-unknown?task_id=ele_1", "DELETE"],
+                           ["/api/tasks/submission-unknown?all_accounts=true", "DELETE"]]);
+})().catch(error => {console.error(error); process.exitCode = 1;});
+'''.replace("HELPERS", helpers)
+    subprocess.run([shutil.which("node"), "-e", script], check=True)
+
+
 def test_idless_reconciliation_resumes_queries_only(service, monkeypatch):
     class HistoryClient(Client):
         def find_generation(self, task):
@@ -997,6 +1069,7 @@ def test_idless_reconciliation_resumes_queries_only(service, monkeypatch):
                                        "upstream_request": {"body": {"model_id": "muse-image-2"}}})
     service.resume(task_id)
     assert service.store.task(task_id)["upstream_request"]["reconciled"]
+    assert service.clear_unknown_tasks(task_id) == 0
     service._resume_poll(task_id)
     assert service.store.task(task_id)["status"] == "failed"
     assert service._pool.calls[-1][0] == service._resume_poll and Client.submissions == 0

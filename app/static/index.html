@@ -8,7 +8,7 @@
   <link rel="stylesheet" href="/static/styles.css?v=20261014-3">
   <script src="https://unpkg.com/lucide@0.468.0/dist/umd/lucide.min.js" defer></script>
   <script src="/api/cost-reference/assets/task-cost.js"></script>
-<script src="/static/app.js?v=history-20261223" defer></script>
+  <script src="/static/app.js?v=cleanup-20261223" defer></script>
   <script src="/static/browser-assist.js?v=20261011-1" defer></script>
   <script src="/static/account-login.js?v=20261014-2" defer></script>
 </head>
@@ -60,7 +60,11 @@
     <section class="workspace-section">
       <div class="section-head">
         <div class="title-row"><h2>最近任务</h2><span class="caption" id="taskCount">0 个任务</span></div>
-        <div class="section-actions"><button class="icon-button" id="tasksRefresh" type="button" title="刷新任务"><i data-lucide="refresh-cw"></i></button><button class="icon-button danger" id="clearTasks" type="button" title="清理已结束任务"><i data-lucide="trash-2"></i></button></div>
+        <div class="section-actions">
+          <button class="button danger" id="clearUnknownTasks" type="button">清理待核实</button>
+          <button class="icon-button" id="tasksRefresh" type="button" title="刷新任务"><i data-lucide="refresh-cw"></i></button>
+          <button class="icon-button danger" id="clearTasks" type="button" title="清理已结束任务（保留待核实）"><i data-lucide="trash-2"></i></button>
+        </div>
       </div>
       <div class="table-wrap tasks-wrap">
         <table><thead><tr><th>任务 / 账号</th><th>模型参数 / 提示词 / 素材</th><th>消耗额</th><th>状态</th><th>进度 / 耗时</th><th>创建 / 更新时间</th><th class="result-col">结果</th></tr></thead><tbody id="tasksBody"></tbody></table>
@@ -121,7 +125,11 @@
   </form></dialog>
 
   <dialog id="detailDialog" class="detail-dialog"><div class="dialog-form">
-    <header><div><p class="eyebrow" id="detailId">TASK</p><h2 id="detailTitle">任务详情</h2></div><div class="section-actions"><button class="button" id="resumeTaskButton" type="button" hidden>恢复查询</button><button class="icon-button close" type="button"><i data-lucide="x"></i></button></div></header>
+    <header><div><p class="eyebrow" id="detailId">TASK</p><h2 id="detailTitle">任务详情</h2></div><div class="section-actions">
+      <button class="button danger" id="clearUnknownTask" type="button" hidden>清理此记录</button>
+      <button class="button" id="resumeTaskButton" type="button" hidden>恢复查询</button>
+      <button class="icon-button close" type="button"><i data-lucide="x"></i></button>
+    </div></header>
     <div class="facts" id="detailFacts"></div><section class="prompt-panel"><div><span>提示词</span><b id="detailMeta"></b></div><p id="detailPrompt">-</p><div class="media-list" id="detailMedia"></div></section>
     <div class="audit-tabs segmented" id="auditTabs"><button class="active" type="button" data-key="caller_request">调用者请求</button><button type="button" data-key="upstream_request">ElevenLabs 请求摘要</button><button type="button" data-key="upstream_response">ElevenLabs 响应摘要</button><button type="button" data-key="caller_response">调用者响应</button></div><pre class="audit-code" id="auditCode"></pre>
   </div></dialog>

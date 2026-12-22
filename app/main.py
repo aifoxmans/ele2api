@@ -473,6 +473,16 @@ def clear_tasks() -> dict[str, Any]:
     return {"deleted": store.clear_terminal_tasks()}
 
 
+@app.delete("/api/tasks/submission-unknown", dependencies=[Depends(admin_auth)])
+def clear_unknown_tasks(task_id: str | None = None, all_accounts: bool = False) -> dict[str, int]:
+    if (task_id is None) != all_accounts:
+        raise HTTPException(status_code=422, detail="请指定单个 task_id 或明确选择 all_accounts=true。")
+    deleted = service.clear_unknown_tasks(task_id)
+    if task_id is not None and not deleted:
+        raise HTTPException(status_code=409, detail="任务已清理或不再处于提交待核实状态，请刷新后查看。")
+    return {"deleted": deleted}
+
+
 @app.post("/api/tasks/{task_id}/resume", dependencies=[Depends(admin_auth)])
 def resume_task(task_id: str) -> dict[str, Any]:
     try:

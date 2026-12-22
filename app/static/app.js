@@ -103,6 +103,7 @@ function callerResponse(task) {
 }
 function renderAudit() { const values = { caller_request: state.detail?.caller_request, upstream_request: state.detail?.upstream_request, upstream_response: state.detail?.upstream_response, caller_response: state.detail ? callerResponse(state.detail) : {} }; $("#auditCode").textContent = JSON.stringify(values[state.auditKey] || {}, null, 2); }
 function showDetail(task) {
+  $("#clearUnknownTask").hidden = task.status !== "submission_unknown";
   const reconcile = task.status === "submission_unknown" && task.account_id && !task.run_id && !task.thread_id && task.upstream_request?.body;
   $("#resumeTaskButton").hidden = !reconcile && (!["submission_unknown", "expired"].includes(task.status) || !task.run_id || !task.thread_id);
   $("#resumeTaskButton").textContent = reconcile ? "核对上游记录" : "恢复查询";
@@ -171,7 +172,47 @@ $("#settingsForm").addEventListener("submit", async (event) => { event.preventDe
 $("#taskForm").addEventListener("submit", async (event) => { event.preventDefault(); if (!validateJson()) return; try { const task = await api("/api/tasks", { method: "POST", body: $("#requestJson").value }); $("#taskDialog").close(); toast(`任务已创建：${task.id}`); await refresh(); } catch (error) { toast(error.message, true); } });
 $("#clearTasks").addEventListener("click", async () => { try { const result = await api("/api/tasks", { method: "DELETE" }); toast(`已清理 ${result.deleted} 个任务`); await refresh(); } catch (error) { toast(error.message, true); } });
 
-$("#resumeTaskButton").addEventListener("click", async () => { const task = state.detail; if (!task) return; const button = $("#resumeTaskButton"); button.disabled = true; try { await api(`/api/tasks/${encodeURIComponent(task.id)}/resume`, { method: "POST" }); toast("已恢复原任务查询"); showDetail(await api(`/api/tasks/${encodeURIComponent(task.id)}`)); await refresh(); } catch (error) { toast(error.message, true); } finally { button.disabled = false; } });
+function setDetailBusy(busy) {
+  $("#clearUnknownTask").disabled = busy;
+  $("#resumeTaskButton").disabled = busy;
+}
+
+async function clearUnknownTasks(task) {
+  if (task !== null && (!task?.id || task.status !== "submission_unknown")) return;
+  const target = task ? `任务 ${task.id} 的本地记录` : "所有账号的全部“提交待核实”记录（含列表外的记录）";
+  if (!window.confirm(`确认清理${target}？\n清理后无法再从这里核对或恢复查询。上游任务不会取消，仍可能计费。`)) return;
+  const query = task ? `?task_id=${encodeURIComponent(task.id)}` : "?all_accounts=true";
+  $("#clearUnknownTasks").disabled = true;
+  setDetailBusy(true);
+  try {
+    const result = await api(`/api/tasks/submission-unknown${query}`, { method: "DELETE" });
+    if (task && state.detail === task) $("#detailDialog").close();
+    toast(`已清理 ${result.deleted} 条待核实记录`);
+    await refresh();
+  } catch (error) { toast(error.message, true); }
+  finally {
+    $("#clearUnknownTasks").disabled = false;
+    setDetailBusy(false);
+  }
+}
+$("#clearUnknownTasks").addEventListener("click", () => clearUnknownTasks(null));
+$("#clearUnknownTask").addEventListener("click", () => {
+  if (state.detail) clearUnknownTasks(state.detail);
+});
+$("#resumeTaskButton").addEventListener("click", async () => {
+  const task = state.detail;
+  if (!task) return;
+  setDetailBusy(true);
+  try {
+    const path = `/api/tasks/${encodeURIComponent(task.id)}`;
+    await api(`${path}/resume`, { method: "POST" });
+    toast("已恢复原任务查询");
+    const updated = await api(path);
+    if (state.detail === task && $("#detailDialog").open) showDetail(updated);
+    await refresh();
+  } catch (error) { toast(error.message, true); }
+  finally { setDetailBusy(false); }
+});
 
 icons(); refresh(); setInterval(refresh, 8000);
 
