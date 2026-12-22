@@ -14,17 +14,36 @@ Call `GET /v1/models` with `Authorization: Bearer <ELE_API_KEY>`. Image and vide
 
 ## Account sync
 
-Send JSON to `POST /api/accounts/sync` over HTTPS. Pass `ELE_ADMIN_TOKEN` in `X-Admin-Token` or as an `Authorization: Bearer` token. Use a trusted server for this integration because the token has full administrative privileges. The generation key, browser login cookie and cost sync key do not grant sync access.
+Send JSON over HTTPS to `POST /api/accounts/sync` with `X-Admin-Token: <ELE_ADMIN_TOKEN>` or `Authorization: Bearer <ELE_ADMIN_TOKEN>`. This token has full administrative privileges. Keep it on a trusted server. Generation keys and browser login cookies do not authorize sync.
+
+### Passwordless profile import
 
 ```json
-{"accounts":[{"email":"operator`example.org","password":"<account password>","auto_login":true,"max_concurrency":2}]}
+{
+  "name": "studio-a",
+  "profile": {
+    "session": {
+      "firebase_api_key": "<Firebase web API key>",
+      "refresh_token": "<authorized Firebase refresh token>"
+    },
+    "browser": {
+      "user_agent": "<browser user agent>",
+      "cookies": [{"domain": ".elevenlabs.io", "name": "example", "value": "<cookie value>", "path": "/", "httpOnly": true}]
+    }
+  }
+}
 ```
 
-A single account object, a list, or an `accounts` wrapper is accepted. Batches support 1–100 entries. Results include `ok`, `account_id`, `created`, `status` and `login_queued`. Check `failed` and each indexed result on a batch response. Single requests return 401 for authentication failures, 409 for conflicts and 422 for invalid data.
+- Send only the ElevenLabs session you are authorized to use. Omit the optional `browser` object if unnecessary. Supply an account `name` or `email`. A login password is never required for a profile and mixing one into a profile sync is rejected.
+- The session accepts `access_token`, `token_expires_at` (Unix seconds), `refresh_token` and `firebase_api_key`. A refresh-only session uses Firebase's normal refresh grant. A session without a refresh token needs a current Firebase ID token. A Firebase SDK user with `apiKey`, `email` and `stsTokenManager` (`accessToken`, `refreshToken`, `expirationTime` in milliseconds) can also be supplied as `profile.firebase`. Flat profile fields are accepted.
+- The browser section accepts `user_agent`, `dfp`, and `cookies` as site cookie records or `cookie` as an ElevenLabs-only header string. Only the ElevenLabs web domains are imported. Full browser directories, arbitrary site storage and cookie-only profiles are unnecessary. A profile replaces the saved session as a unit. Missing access/refresh tokens and cookies are not mixed with previous credentials.
+- A new or changed profile starts in `pending`. The next managed browser check applies the profile once, including when a previous browser session is open. Call `POST /api/accounts/{id}/check` with `X-Admin-Token` for immediate verification or wait for normal maintenance. Only a successful upstream check makes the account active. Interactive verification may still be required.
 
-- Match by `name` or case-insensitive `email`. Omitted settings and empty credential strings preserve saved values. Conflicting identities cannot be merged. Supply `proxy_url` or use automatic assignment.
-- `login_email` and `login_password` are also accepted. Password imports normally queue browser login. Set `auto_login` to false for storage only. Repeated requests do not create duplicate accounts or parallel login jobs. Disabled accounts stay disabled unless explicitly enabled.
-- To import an authorized Firebase session use `name` or `email` and the session fields below. The account remains pending until verification. Trigger `POST /api/accounts/{id}/check` with `X-Admin-Token` to verify immediately, or wait for normal maintenance. A saved account may still require interactive verification.
+### Request and response
+
+A single account, a list or an `accounts` wrapper is accepted. Batches support 1–100 entries. Results include `ok`, `account_id`, `created`, `status` and `login_queued`. Check `failed` and each indexed result on a batch response. Single requests return 401 for authentication failures, 409 for conflicts and 422 for invalid data.
+
+Match by `name` or case-insensitive `email`. Conflicting identities cannot be merged. Supply `proxy_url` or use automatic assignment. Existing flat session imports and separate `login_email` / `login_password` imports remain supported. Disabled accounts stay disabled unless explicitly enabled.
 
 ## Start
 

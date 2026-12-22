@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from .profile_sync import normalize_profile, token_identity
 from .reference_usage import billing_usage, receipt
 from .cost_adapter import build_observations, input_evidence, cost_values
 
@@ -240,7 +241,7 @@ class Service:
         host = "[" + parsed.hostname + "]" if ":" in parsed.hostname else parsed.hostname
         return [urlunsplit((parsed.scheme, f"{host}:{port}", "", "", "")) for port in AUTO_PROXY_PORTS]
 
-    def add_account(self, body: dict[str, Any]) -> dict[str, Any]:
+    def add_account(self, body: dict[str, Any], *, profile_cookies: list[dict] | None = None) -> dict[str, Any]:
         payload = dict(body)
         with self._lock:
             if not str(payload.get("proxy_url") or "").strip():
@@ -263,7 +264,7 @@ class Service:
                             break
             if not str(payload.get("proxy_url") or "").strip():
                 raise ValueError("account proxy is required; provide one or enable automatic assignment")
-            return self.store.upsert_account(payload)
+            return self.store.upsert_account(payload, profile_cookies=profile_cookies)
 
     @staticmethod
     def _sync_fields(item: Any) -> dict[str, Any]:
@@ -304,7 +305,14 @@ class Service:
 
     def sync_account(self, item: Any) -> dict[str, Any]:
         """Upsert by name or login email, serializing retries with account selection."""
+        cookies = None
+        if isinstance(item, dict) and "profile" in item:
+            item, cookies = normalize_profile(item)
         data = self._sync_fields(item)
+        if cookies is not None:
+            # A profile is a complete replacement, never mix two users' tokens.
+            for key in ("access_token", "refresh_token", "cookie", "user_agent", "dfp"):
+                data.setdefault(key, "")
         name = data.get("name", "").strip()
         email = data.get("login_email", "").strip().casefold()
         if not (name or email) or (email and not re.fullmatch(r"[^@\s]+@[^@\s]+", email)):
@@ -329,6 +337,17 @@ class Service:
             if old:
                 account_id = old["id"]
                 data.setdefault("max_concurrency", old["max_concurrency"])
+                if cookies is not None:
+                    if not self.browser_runtime.managed(old):
+                        raise RuntimeError("profile sync requires a managed account browser")
+                    previous = token_identity(old["access_token"])
+                    incoming = token_identity(data["access_token"])
+                    prior_uid = previous.get("sub") or previous.get("user_id")
+                    incoming_uid = incoming.get("sub") or incoming.get("user_id")
+                    if prior_uid and incoming_uid and prior_uid != incoming_uid:
+                        raise RuntimeError("conflicting profile identities")
+                    if old["firebase_api_key"] and old["firebase_api_key"] != data["firebase_api_key"]:
+                        raise RuntimeError("conflicting Firebase projects")
                 # The login queue temporarily disables the account until verification succeeds.
                 replay = all(value == old[key] or (key == "enabled" and value and self.login_in_progress(account_id))
                              for key, value in data.items())
@@ -347,8 +366,10 @@ class Service:
                      and data.get("enabled", old.get("enabled", True)) and old.get("status") != "active")
             if login and len(self._login_pending) >= MAX_LOGIN_JOBS:
                 raise RuntimeError("automatic login queue is full")
-            account = self.add_account(data)
-            if login:
+            account = self.add_account(data, profile_cookies=cookies)
+            if cookies is not None:
+                self._model_restrictions = {k: v for k, v in self._model_restrictions.items() if k[0] != account["id"]}
+            elif login:
                 self.queue_account_login(account["id"])
                 account = self.store.account(account["id"])
             elif session and old and any(data[k] != old[k] for k in ("access_token", "refresh_token") if k in data):

@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable
 
-from .browser import BrowserError, browser_alive, start_managed_browser, stop_managed_browser
+from .browser import BrowserError, CDPBrowser, browser_alive, start_managed_browser, stop_managed_browser
 
 
 class BrowserRuntime:
@@ -42,12 +42,17 @@ class BrowserRuntime:
             current_port = int(current.get("cdp_port") or 0)
             if (current.get("managed_profile") and current_port != 19300 + account_id
                     and current_port and browser_alive(current_port)):
-                self._leases[account_id] = self._leases.get(account_id, 0) + 1
-                return current, True
-            settings = self.settings()
-            port = start_managed_browser(current,
-                chrome=str(settings["chrome_executable"]),
-                profiles=Path(str(settings["chrome_user_data_root"])))
+                port = current_port
+            else:
+                settings = self.settings()
+                port = start_managed_browser(current,
+                    chrome=str(settings["chrome_executable"]),
+                    profiles=Path(str(settings["chrome_user_data_root"])))
+            if current.get("pending_profile"):
+                self.assert_idle(account_id)
+                restored = CDPBrowser(port).import_profile(current)
+                self.store.finish_profile_import(current, restored)
+                current = self.store.account(account_id, private=True)
             if int(current.get("cdp_port") or 0) != port:
                 self.store.update_account(account_id, {"cdp_port": port})
             self._leases[account_id] = self._leases.get(account_id, 0) + 1

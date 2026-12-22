@@ -18,6 +18,8 @@ from typing import Any
 import websocket
 import requests
 
+from .profile_sync import token_identity
+
 
 BASE = "https://elevenlabs.io"
 API_BASE = "https://api.us.elevenlabs.io"
@@ -118,6 +120,9 @@ def refresh_firebase_auth(account: dict[str, Any]) -> dict[str, Any]:
 
 
 def _restore_managed_auth(account: dict[str, Any], port: int) -> None:
+    if account.get("pending_profile"):
+        # BrowserRuntime applies explicit syncs even when an old session is live.
+        return
     if account.get("access_token") or account.get("refresh_token"):
         browser = CDPBrowser(port)
         deadline = time.monotonic() + 8
@@ -379,20 +384,40 @@ class CDPBrowser:
                 "firebase_api_key": str(page.get("firebase_api_key") or ""),
                 "token_expires_at": float(page.get("token_expires_at") or 0)}
 
-    def restore_auth(self, account: dict[str, Any]) -> None:
+    def import_profile(self, account: dict[str, Any]) -> dict[str, Any]:
+        """Apply a validated snapshot once, only in this account's managed browser."""
+        if self.evaluate("location.origin") != BASE:
+            raise BrowserError("profile import requires the ElevenLabs origin")
+        expected = self.restore_auth(account)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            try:
+                current = self.collect_auth()
+                if current.get("access_token") == expected:
+                    return current
+            except BrowserError:
+                pass  # Navigation may replace the execution context.
+            time.sleep(.2)
+        raise BrowserError("synchronized session is not ready in the account browser")
+
+    def restore_auth(self, account: dict[str, Any]) -> str:
         """Seed an imported authorized Firebase session into a fresh owned profile."""
         auth = dict(account)
         if float(auth.get("token_expires_at") or 0) <= time.time() + 60:
             auth.update(refresh_firebase_auth(auth))
         token = str(auth.get("access_token") or "")
-        try:
-            payload = token.split(".")[1]
-            claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
-            uid = str(claims.get("user_id") or claims.get("sub") or "")
-        except (ValueError, IndexError, TypeError) as exc:
-            raise BrowserRejected("LOGIN_REQUIRED: invalid imported Firebase session") from exc
-        if not uid or not auth.get("firebase_api_key"):
+        claims = token_identity(token)
+        uid = str(claims.get("user_id") or claims.get("sub") or "")
+        if not uid:
+            raise BrowserRejected("LOGIN_REQUIRED: invalid imported Firebase session")
+        if not auth.get("firebase_api_key"):
             raise BrowserRejected("LOGIN_REQUIRED: incomplete imported Firebase session")
+        if account.get("pending_profile"):
+            if account.get("login_email"):
+                self._login_identity(auth, account["login_email"])
+            cookies = json.loads(account["pending_profile"])
+            if cookies:
+                self.command("Network.setCookies", {"cookies": cookies})
         # Claims only reconstruct the SDK's local state. The upstream validates
         # the actual token on authenticated API requests.
         value = {"uid": uid, "email": claims.get("email"), "emailVerified": bool(claims.get("email_verified")),
@@ -400,8 +425,9 @@ class CDPBrowser:
                  "stsTokenManager": {"accessToken": token, "refreshToken": auth.get("refresh_token") or "",
                                      "expirationTime": float(auth["token_expires_at"]) * 1000}}
         record = {"fbase_key": "firebase:authUser:" + str(auth["firebase_api_key"]) + ":[DEFAULT]", "value": value}
-        expression = r'''(async()=>{const record=RECORD;
-          const db=await new Promise((resolve,reject)=>{const r=indexedDB.open('firebaseLocalStorageDb',1);
+        expression = r'''(async()=>{if(location.origin!=="https://elevenlabs.io")return false;
+          const record=RECORD;
+          const db=await new Promise((resolve,reject)=>{const r=indexedDB.open('firebaseLocalStorageDb');
             r.onupgradeneeded=()=>{if(!r.result.objectStoreNames.contains('firebaseLocalStorage'))r.result.createObjectStore('firebaseLocalStorage',{keyPath:'fbase_key'});};
             r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(Error('session storage'));});
           await new Promise((resolve,reject)=>{const t=db.transaction('firebaseLocalStorage','readwrite');t.objectStore('firebaseLocalStorage').put(record);t.oncomplete=resolve;t.onerror=()=>reject(Error('session write'));});
@@ -409,6 +435,7 @@ class CDPBrowser:
         if not self.evaluate(expression, await_promise=True):
             raise BrowserError("could not restore the authorized browser session")
         self.command("Page.navigate", {"url": BASE + "/app/image-video"})
+        return token
 
     def hcaptcha_token(self) -> str:
         """Execute the normal website CAPTCHA; challenges remain normal challenges."""

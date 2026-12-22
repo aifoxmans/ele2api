@@ -488,7 +488,7 @@ def integration_docs() -> PlainTextResponse:
     models = ", ".join(item["id"] for item in public_models() if item["meta"]["upstream_mapping_observed"])
     return PlainTextResponse(f"ELE2API / ELEAPI\n\nPOST /v1/videos\nGET /v1/videos/{{task_id}}\n"
                              "POST /api/accounts/sync requires X-Admin-Token or Bearer ELE_ADMIN_TOKEN.\n"
-                             "Send one account or {\"accounts\":[...]} with email/password or Firebase session fields.\n"
+                             "Send one account or {\"accounts\":[...]} with profile.session and optional profile.browser.\n"
                              "POST /v1/images/generations and GET /v1/images/{task_id}\n"
                              "WS /v1/audio/speech/live and /v1/audio/transcriptions/live (requires ELEVENLABS_API_KEY)\n"
                              "Successful videos may include billing_usage.input_video_seconds (verified or none).\n"

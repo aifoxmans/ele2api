@@ -120,6 +120,8 @@ class Store:
             for field in ACCOUNT_TEXT_SECRETS:
                 if field not in account_fields:
                     db.execute(f"ALTER TABLE accounts ADD COLUMN {field} TEXT NOT NULL DEFAULT ''")
+            if "pending_profile" not in account_fields:
+                db.execute("ALTER TABLE accounts ADD COLUMN pending_profile TEXT NOT NULL DEFAULT ''")
             if "token_expires_at" not in account_fields:
                 db.execute("ALTER TABLE accounts ADD COLUMN token_expires_at REAL NOT NULL DEFAULT 0")
             if "managed_profile" not in {row[1] for row in db.execute("PRAGMA table_info(accounts)")}:
@@ -145,6 +147,7 @@ class Store:
     @staticmethod
     def _account(row: sqlite3.Row) -> dict[str, Any]:
         value = dict(row)
+        value.pop("pending_profile", None)
         value["authorized"] = bool(value.get("access_token") or value.get("refresh_token"))
         value["password_configured"] = bool(value.get("login_password"))
         email = str(value.get("login_email") or "")
@@ -193,7 +196,7 @@ class Store:
             row = db.execute("SELECT * FROM accounts WHERE id=?", (account_id,)).fetchone()
         return (dict(row) if private else self._account(row)) if row else None
 
-    def upsert_account(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def upsert_account(self, payload: dict[str, Any], *, profile_cookies: list[dict] | None = None) -> dict[str, Any]:
         payload = {**payload, **_account_secrets(payload)}
         name = str(payload.get("name") or "").strip()
         if not name:
@@ -234,10 +237,28 @@ class Store:
                      max_concurrency, priority if priority is not None else 0,
                      int(bool(payload.get("enabled", True))), now))
                 account_id = int(cursor.lastrowid)
-        secret_values = _account_secrets(payload)
-        if secret_values:
-            return self.update_account(account_id, secret_values)
+            # Commit the session and its pending browser import together. Never publish
+            # new credentials with the previous account's active status.
+            secrets = _account_secrets(payload)
+            if profile_cookies is not None:
+                secrets.update(pending_profile=_json(profile_cookies), status="pending", last_error="")
+                db.execute("DELETE FROM media_cache WHERE account_id=?", (account_id,))
+            elif "access_token" in secrets or "refresh_token" in secrets:
+                secrets["pending_profile"] = ""
+            if secrets:
+                db.execute("UPDATE accounts SET " + ",".join(f"{key}=?" for key in secrets) + " WHERE id=?",
+                           (*secrets.values(), account_id))
         return self.account(account_id) or {}
+
+    def finish_profile_import(self, account: dict[str, Any], session: dict[str, Any]) -> None:
+        with self._lock, self._connect() as db:
+            cursor = db.execute("""UPDATE accounts SET pending_profile='',access_token=?,refresh_token=?,
+                                   token_expires_at=? WHERE id=? AND pending_profile=? AND access_token=? AND refresh_token=?""",
+                                (session["access_token"], session.get("refresh_token") or account["refresh_token"],
+                                 session.get("token_expires_at") or account["token_expires_at"], account["id"],
+                                 account["pending_profile"], account["access_token"], account["refresh_token"]))
+            if not cursor.rowcount:
+                raise RuntimeError("profile changed during restore")
 
     def create_pending_account(self, name: str, proxy_url: str,
                                max_concurrency: int = 1) -> dict[str, Any]:
@@ -275,6 +296,8 @@ class Store:
                    "enabled", "status", "balance", "last_error", "last_checkin_date", *ACCOUNT_SECRET_FIELDS}
         data = {key: value for key, value in values.items() if key in allowed}
         data.update(_account_secrets(values))
+        if "access_token" in values or "refresh_token" in values:
+            data["pending_profile"] = ""
         if "max_concurrency" in data and not 1 <= int(data["max_concurrency"]) <= 50:
             raise ValueError("max_concurrency must be between 1 and 50")
         if "priority" in data:
