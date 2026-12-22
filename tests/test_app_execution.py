@@ -1014,3 +1014,25 @@ def test_pre_submit_validation_unavailable_is_not_an_ambiguous_post(service, mon
     result = service.store.task(task_id)
     assert result["status"] == "failed" and result["error_code"] == "GENERATION_PREFLIGHT_FAILED"
     assert not result["run_id"]
+
+
+def test_admin_only_account_selection_never_spills_over_to_another_account(service, sync_api, monkeypatch):
+    selected = extra_account(service, "target")["id"]
+    body = {"model": "muse-image-2", "account_id": selected, "prompt": "single test", "n": 1}
+    api_key = {"Authorization": "Bearer generation-key"}
+    assert sync_api.post("/v1/images/generations", headers=api_key, json=body).status_code == 422
+    assert sync_api.post("/api/tasks", headers=api_key, json=body).status_code == 401
+    assert sync_api.post("/api/tasks", headers=SYNC_HEADERS, json={**body, "account_id": 999}).status_code == 503
+    calls = []
+
+    class PinnedClient(Client):
+        def submit(self, normalized, assets):
+            calls.append(self.account["id"])
+            raise AccountQuotaRejected("quota exceeded")
+
+    monkeypatch.setattr("app.service.EleClient", PinnedClient)
+    task = sync_api.post("/api/tasks", headers=SYNC_HEADERS, json=body).json()
+    service._run(task["id"])
+    assert calls == [selected]
+    assert service.store.task(task["id"])["status"] == "failed"
+    assert service.store.task(task["id"])["normalized"]["pinned_account_id"] == selected

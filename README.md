@@ -145,3 +145,5 @@ Prepare a private `.env` in `DEPLOY_PATH`, register the repository runner with l
 Services on the shared Docker network can use `http://ele2api:8817`. The LAN console is available at the host IP and mapped port. Existing environment files, account data, and compose configuration are preserved on subsequent deployments; deployment waits rather than interrupting active tasks or logins.
 
 Raw protocol captures, authenticated sessions, personal media, environment files, databases, and private deployment receipts are excluded from this public repository.
+
+For a single-account diagnostic, administrators can submit a task using `POST /api/tasks` with a positive integer `account_id` in the JSON body. Only that enabled, eligible account may run the task. Model restrictions or insufficient credits cannot switch it to another account. Public generation endpoints reject account selection.

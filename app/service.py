@@ -628,6 +628,11 @@ class Service:
             request, strict_prompt_media_references=settings["strict_prompt_media_references"],
             use_default_reference_video=settings["use_default_reference_video"],
             default_reference_video_resolution=settings["default_reference_video_resolution"])
+        pinned = request.get("account_id")
+        if "account_id" in request:
+            if type(pinned) is not int or not 1 <= pinned < 2**63:
+                raise ValueError("account_id must be a positive integer")
+            normalized["pinned_account_id"] = pinned
         caller_videos = len(normalized["videos"]) - int(bool(normalized.get("fixed_reference_video")))
         if not settings["allow_video_reference_inputs"] and caller_videos:
             raise ValueError("video reference inputs are disabled by service settings")
@@ -641,7 +646,7 @@ class Service:
                 existing = self.store.idempotent_task(idempotency_key, request)
                 if existing:
                     return self.public_task(existing)
-            if not self._has_eligible_account(estimated_cost, set()):
+            if not self._has_eligible_account(estimated_cost, set(), pinned=pinned):
                 raise AccountPoolUnavailable("no available ElevenLabs account")
             if self.store.active_count() >= int(settings["task_workers"]) + int(settings["task_queue_capacity"]):
                 raise RuntimeError("ELEAPI queue is full")
@@ -655,16 +660,13 @@ class Service:
         return self.public_task(task)
 
     def _reserve_account(self, estimated_cost: float = 0, *,
-                         exclude_ids: set[int] | None = None, model: str = "") -> dict[str, Any] | None:
+                         exclude_ids: set[int] | None = None, model: str = "",
+                         pinned: int | None = None) -> dict[str, Any] | None:
         excluded = exclude_ids or set()
         with self._lock:
             if sum(self._active.values()) >= int(self.settings()["task_workers"]):
                 return None
-            accounts = [item for item in self.store.accounts(private=True)
-                        if int(item["id"]) not in excluded and item["enabled"]
-                        and item["status"] == "active" and item["proxy_url"]
-                        and self._account_model_available(int(item["id"]), model)
-                        and (item["balance"] is None or float(item["balance"]) >= estimated_cost)]
+            accounts = list(self._eligible_accounts(estimated_cost, excluded, model=model, pinned=pinned))
             accounts.sort(key=lambda item: (-int(item["priority"]), -(float(item["balance"] or 0)), item["id"]))
             for account in accounts:
                 account_id = int(account["id"])
@@ -679,12 +681,16 @@ class Service:
         with self._lock:
             return not model or self._model_restrictions.get((account_id, model), 0) <= time.monotonic()
 
-    def _has_eligible_account(self, estimated_cost: float, excluded: set[int], *, model: str = "") -> bool:
-        return any(int(item["id"]) not in excluded and item["enabled"]
-                   and item["status"] == "active" and item["proxy_url"]
-                   and self._account_model_available(int(item["id"]), model)
-                   and (item["balance"] is None or float(item["balance"]) >= estimated_cost)
-                   for item in self.store.accounts(private=True))
+    def _eligible_accounts(self, estimated_cost: float, excluded: set[int], *, model: str, pinned: int | None):
+        candidates = self.store.accounts(private=True) if pinned is None else [self.store.account(pinned, private=True)]
+        return (item for item in candidates if item and int(item["id"]) not in excluded and item["enabled"]
+                and item["status"] == "active" and item["proxy_url"]
+                and self._account_model_available(int(item["id"]), model)
+                and (item["balance"] is None or float(item["balance"]) >= estimated_cost))
+
+    def _has_eligible_account(self, estimated_cost: float, excluded: set[int], *,
+                              model: str = "", pinned: int | None = None) -> bool:
+        return any(self._eligible_accounts(estimated_cost, excluded, model=model, pinned=pinned))
 
     def _release_account(self, account_id: int) -> None:
         with self._lock:
@@ -813,11 +819,12 @@ class Service:
         attempted = list(task["attempted_account_ids"])
         model_excluded: set[int] = set()
         target_model = task["normalized"]["upstream_model"]
+        pinned = task["normalized"].get("pinned_account_id")
         credit_reason = task.get("error_message") or "ElevenLabs account has insufficient credits"
         unavailable_code = "INSUFFICIENT_CREDITS" if attempted else "ACCOUNT_POOL_UNAVAILABLE"
         unavailable_message = credit_reason if attempted else "no available ElevenLabs account"
-        if not self._has_eligible_account(estimated_cost, set(attempted) | model_excluded, model=target_model):
-            if self._has_eligible_account(estimated_cost, set(attempted) | model_excluded):
+        if not self._has_eligible_account(estimated_cost, set(attempted) | model_excluded, model=target_model, pinned=pinned):
+            if self._has_eligible_account(estimated_cost, set(attempted) | model_excluded, pinned=pinned):
                 unavailable_code = "ACCOUNT_MODEL_UNAVAILABLE"
                 unavailable_message = "no eligible ElevenLabs account currently supports the requested model"
             self._fail(task_id, unavailable_code, unavailable_message)
@@ -828,7 +835,7 @@ class Service:
             current = self.store.task(task_id)
             if not current or current["status"] != "queued":
                 return
-            if not self._has_eligible_account(estimated_cost, set(attempted) | model_excluded, model=target_model):
+            if not self._has_eligible_account(estimated_cost, set(attempted) | model_excluded, model=target_model, pinned=pinned):
                 self._fail(task_id, unavailable_code, unavailable_message)
                 return
             if not self._worker_slots.acquire(timeout=1):
@@ -851,9 +858,9 @@ class Service:
                 account = None
                 account_deadline = time.monotonic() + int(self.settings()["task_timeout_seconds"])
                 while not self._stop.is_set() and time.monotonic() < account_deadline:
-                    account = self._reserve_account(estimated_cost, exclude_ids=set(attempted) | model_excluded, model=target_model)
+                    account = self._reserve_account(estimated_cost, exclude_ids=set(attempted) | model_excluded, model=target_model, pinned=pinned)
                     if account or not self._has_eligible_account(
-                            estimated_cost, set(attempted) | model_excluded, model=target_model):
+                            estimated_cost, set(attempted) | model_excluded, model=target_model, pinned=pinned):
                         break
                     self._stop.wait(1)
                 if not account:
@@ -955,7 +962,7 @@ class Service:
                     self.store.update_account(account_id, {"last_error": credit_reason[:300]})
                     logger.warning("ELE task %s credit rejection on account %s (attempt %s/%s)",
                                    task_id, account_id, len(attempted), MAX_CREDIT_ACCOUNT_ATTEMPTS)
-                    if len(attempted) >= MAX_CREDIT_ACCOUNT_ATTEMPTS:
+                    if pinned is not None or len(attempted) >= MAX_CREDIT_ACCOUNT_ATTEMPTS:
                         self._fail(task_id, "INSUFFICIENT_CREDITS", credit_reason)
                         return
                     self.store.update_task(task_id, {"status": "queued", "progress": 0,
@@ -997,7 +1004,7 @@ class Service:
             self._poll(task_id, client,
                        time.monotonic() + int(self.settings()["task_timeout_seconds"]))
         except AccountCreditRejected as exc:
-            if (task.get("upstream_request") or {}).get("reconciled"):
+            if task["normalized"].get("pinned_account_id") or (task.get("upstream_request") or {}).get("reconciled"):
                 self._fail(task_id, "INSUFFICIENT_CREDITS", str(exc))
                 return
             attempted = list(task["attempted_account_ids"])

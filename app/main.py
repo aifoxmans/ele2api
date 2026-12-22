@@ -456,7 +456,7 @@ def admin_tasks(limit: int = 100) -> list[dict[str, Any]]:
 @app.post("/api/tasks", dependencies=[Depends(admin_auth)])
 def admin_create_task(body: dict[str, Any] = Body(...),
                       idempotency_key: str = Header(default="")) -> dict[str, Any]:
-    return _create(body, idempotency_key=idempotency_key)
+    return _create(body, idempotency_key=idempotency_key, admin=True)
 
 
 @app.get("/api/tasks/{task_id}", dependencies=[Depends(admin_auth)])
@@ -508,8 +508,10 @@ def integration_docs() -> PlainTextResponse:
                              "submission_unknown means the upstream may have accepted the task; do not resubmit.\n")
 
 
-def _create(body: dict[str, Any], *, idempotency_key: str = "") -> dict[str, Any]:
+def _create(body: dict[str, Any], *, idempotency_key: str = "", admin: bool = False) -> dict[str, Any]:
     try:
+        if "account_id" in body and not admin:
+            raise ValueError("only admin tasks can select an account")
         result = service.create(body, idempotency_key=idempotency_key)
     except IdempotencyConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
