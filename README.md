@@ -1,6 +1,16 @@
 # ELE2API
 
-ElevenLabs video task gateway with a Pip-style account pool, proxied browser login, task console, settings, and API documentation. Each account keeps its own browser profile, authenticated session, and proxy. Video requests follow the normal web upload, material validation, submission, and result-query workflow.
+ElevenLabs image, video and Live audio gateway with a Pip-style account pool, proxied browser login, task console, settings, and API documentation. Each account keeps its own browser profile, authenticated session, and proxy. Video requests follow the normal web upload, material validation, submission, and result-query workflow.
+
+## Generation and Live audio
+
+Call `GET /v1/models` with `Authorization: Bearer <ELE_API_KEY>`. Image and video entries describe mapped upstream capabilities. The selected account must still have access and receive a valid quote. For the schema source, model families and limitations see [protocol notes](docs/protocol.md).
+
+- `POST /v1/images/generations` accepts e.g. `{"model":"gpt-image-2.6-sunburst","prompt":"A glass garden","resolution":"2K","quality":"high","background":true}`. Poll `GET /v1/images/{task_id}` for `data[0].url`. Use `background:false` for synchronous waiting and `image_background` for transparency. Image edits accept `image_urls`. Request one output per task.
+- `POST /v1/videos` and `POST /api/v3/contents/generations/tasks` accept `first_frame` and `last_frame` or the corresponding image roles in `content`. Successful queries can include `billing_usage` with `version: 1`, `input_video_seconds` and `input_video_seconds_source`. The source is `verified` for finalized caller inputs and `none` for zero caller videos. Missing usage means unknown. Never substitute zero for missing evidence.
+- Live uses a separate server-side `ELEVENLABS_API_KEY` with official API access. Set it in the private environment and recreate the service to enable discovery. Keep gateway credentials in headers. Live sockets use one upstream connection, bypass the website task pool and do not create stored tasks. Official API billing applies.
+- Connect to `/v1/audio/speech/live?model_id=eleven_v4_turbo&voice_id=VOICE_ID`. Send `{"text":"Hello","flush":true}` and then `{"close_socket":true}`. Read base64 `audio` until `is_final`. For native voice registration and multiple turns use `/v1/text-to-dialogue/stream-input` without the voice query, following the [Live speech guide](https://elevenlabs.io/docs/eleven-api/guides/how-to/websockets/realtime-tdd).
+- Connect to `/v1/audio/transcriptions/live?model_id=scribe_v3_live&audio_format=pcm_16000&commit_strategy=manual` or `/v1/speech-to-text/realtime`. Send `{"message_type":"input_audio_chunk","audio_base_64":"...","sample_rate":16000,"commit":true}` with actual base64 PCM data. Read partial and committed transcripts per the [realtime STT protocol](https://elevenlabs.io/docs/api-reference/speech-to-text/v-1-speech-to-text-realtime).
 
 ## Start
 

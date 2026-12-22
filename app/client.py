@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 import requests
 
 from .browser import API_BASE, BASE, BrowserError, BrowserRejected, CDPBrowser, account_proxy_url, refresh_firebase_auth
-from .catalog import bind_prompt
+from .catalog import NO_AUDIO_SWITCH, bind_prompt
 from .media import MediaError, _download, upload_media_bytes, validate_material_durations
 from .reference_video import read_reference, reference_spec
 from .store import Store
@@ -96,15 +96,32 @@ def _reference(item: dict[str, Any]) -> dict[str, str]:
 
 
 def build_video_param(normalized: dict[str, Any], assets: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
+    if normalized.get("kind") == "image":
+        if normalized["family"] == "upscale":
+            return {"image": _reference(assets["images"][0]), "resolution": normalized["resolution"]}
+        params = {"aspect_ratio": normalized["aspect_ratio"], **normalized["image_parameters"]}
+        if normalized["resolution"]:
+            params["resolution"] = normalized["resolution"]
+        if assets["images"] or normalized["family"] in {"gpt", "seedream", "seedream_pro"}:
+            params["images"] = [_reference(item) for item in assets["images"]]
+        if assets["videos"]:
+            params["reference_videos"] = [_reference(item) for item in assets["videos"]]
+        return params
     params: dict[str, Any] = {"aspect_ratio": normalized["aspect_ratio"], "duration_secs": normalized["duration"],
                               "resolution": normalized["resolution"].replace("2k", "2K").replace("4k", "4K")
                               if normalized["family"] == "minimax" else normalized["resolution"]}
     family, mode = normalized["family"], normalized.get("mode", "reference_material")
     params["aspect_ratio"] = normalized.get("effective_aspect_ratio") or (
         "auto" if family == "2.5" and (assets["videos"] or mode in {"i2v", "i2v_first_last"}) else normalized["aspect_ratio"])
-    if family in {"minimax", "wan"}:
+    if family in {"minimax", "wan", "flux_max"}:
         params["enhance_prompt"] = normalized.get("enhance_prompt", True)
-    if family not in {"minimax", "kling"}:
+    if family in {"magi", "kling_flash", "muse", "muse_edit", "muse_extend"}:
+        del params["resolution"]
+    if family in {"muse_edit", "muse_extend"}:
+        del params["aspect_ratio"]
+    if family in {"omni", "omni_draft"} and assets["videos"]:
+        del params["duration_secs"]
+    if family not in NO_AUDIO_SWITCH:
         params["generate_audio"] = normalized.get("generate_audio", True)
     if family == "minimax" and normalized["aspect_ratio"] == "auto":
         params["aspect_ratio"] = None
@@ -118,7 +135,11 @@ def build_video_param(normalized: dict[str, Any], assets: dict[str, list[dict[st
     else:
         for kind in ("images", "videos", "audios"):
             if assets[kind]:
-                params["reference_" + kind] = [_reference(item) for item in assets[kind]]
+                if family == "flux" and kind == "videos":
+                    params["source_video"] = _reference(assets[kind][0])
+                else:
+                    key = "images" if family in {"omni", "omni_draft"} and kind == "images" else "reference_" + kind
+                    params[key] = [_reference(item) for item in assets[kind]]
     return params
 
 
@@ -289,7 +310,7 @@ class EleClient:
         if not matches:
             raise AccountModelUnavailable(f"ElevenLabs model {model} is not available for this account", model=model)
         info = matches[0]
-        if info.get("is_region_restricted") or info.get("is_synthetic_restricted") or info.get("is_approved_by_workspace_admin") is False:
+        if info.get("is_available") is False or info.get("is_disabled") or info.get("is_region_restricted") or info.get("is_synthetic_restricted") or info.get("is_approved_by_workspace_admin") is False:
             raise AccountModelUnavailable(f"ElevenLabs model {model} is restricted for this account", model=model)
         self._models_checked.add(model)
 
@@ -361,6 +382,8 @@ class EleClient:
         if checked.get("references_allowed") is not True:
             raise BrowserRejected("ElevenLabs references are not allowed for this model and account")
         quote = self.request("POST", GENERATION + "/price", {**parameters, "generations_count": 1})
+        if _price_evidence(quote)["cost_evidence"].get("quoted") is None:
+            raise BrowserRejected("ElevenLabs did not confirm a valid price for these parameters")
         token = self.browser.hcaptcha_token()
         if not isinstance(token, str) or not token:
             raise BrowserRejected("CAPTCHA_REQUIRED: complete the challenge in the ElevenLabs account browser")

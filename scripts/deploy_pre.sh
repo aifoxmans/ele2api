@@ -9,15 +9,13 @@ if [ ! -f "$DEPLOY_PATH/docker-compose.yml" ]; then
 fi
 compose_checksum="$(sha256sum "$DEPLOY_PATH/docker-compose.yml" | awk '{print $1}')"
 docker network inspect my-shared-net >/dev/null 2>&1 || docker network create my-shared-net
-(
-  cd "$DEPLOY_PATH"
-  pulled=0
-  for attempt in 1 2 3; do
-    if IMAGE_REGISTRY="$IMAGE_REGISTRY" IMAGE_NAMESPACE="$IMAGE_NAMESPACE" IMAGE_NAME="$IMAGE_NAME" IMAGE_TAG="$IMAGE_TAG" docker compose pull "$DEPLOY_SERVICE"; then pulled=1; break; fi
-    sleep 5
-  done
-  test "$pulled" -eq 1
-)
+image="$IMAGE_REGISTRY/$IMAGE_NAMESPACE/$IMAGE_NAME:$IMAGE_TAG"
+test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")" = "$IMAGE_TAG"
+test "$(cd "$DEPLOY_PATH" && docker compose config --images "$DEPLOY_SERVICE")" = "$image"
+previous="$(docker inspect -f '{{.Image}}' "$DEPLOY_SERVICE" 2>/dev/null || true)"
+if [ -n "$previous" ]; then
+  docker tag "$previous" "$IMAGE_REGISTRY/$IMAGE_NAMESPACE/$IMAGE_NAME:rollback"
+fi
 if [ "$(docker inspect -f '{{.State.Running}}' "$DEPLOY_SERVICE" 2>/dev/null || true)" = true ]; then
   active_commands() {
     docker exec -i "$DEPLOY_SERVICE" python - <<'PY'
@@ -44,11 +42,18 @@ PY
 fi
 cd "$DEPLOY_PATH"
 IMAGE_REGISTRY="$IMAGE_REGISTRY" IMAGE_NAMESPACE="$IMAGE_NAMESPACE" IMAGE_NAME="$IMAGE_NAME" IMAGE_TAG="$IMAGE_TAG" docker compose up -d --no-deps --no-build --pull never "$DEPLOY_SERVICE"
+test "$(docker inspect -f '{{.Image}}' "$DEPLOY_SERVICE")" = "$(docker image inspect -f '{{.Id}}' "$image")"
 test "$env_checksum" = "$(sha256sum .env | awk '{print $1}')"
 test "$compose_checksum" = "$(sha256sum docker-compose.yml | awk '{print $1}')"
 for attempt in $(seq 1 30); do
-  if curl -fsS --max-time 5 "$ELE2API_ORIGIN/health" >/dev/null; then exit 0; fi
+  if curl -fsS --max-time 5 "$ELE2API_ORIGIN/health" >/dev/null; then
+    docker tag "$image" "$IMAGE_REGISTRY/$IMAGE_NAMESPACE/$IMAGE_NAME:pre"
+    exit 0
+  fi
   sleep 5
 done
+if [ -n "$previous" ]; then
+  IMAGE_TAG=rollback docker compose up -d --no-deps --no-build --pull never "$DEPLOY_SERVICE"
+fi
 echo "ELE2API did not become healthy; existing data and configuration were preserved."
 exit 1

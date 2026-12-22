@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from .reference_usage import billing_usage, receipt
 from .cost_adapter import build_observations, input_evidence, cost_values
 
 import os
@@ -770,7 +771,8 @@ class Service:
                     self.store.update_account(account_id, {"balance": before, "status": "active"})
                     self.store.update_task(task_id, {"balance_before": before, "progress": 12})
                     assets = client.upload_inputs(task["normalized"])
-                    self.store.update_task(task_id, {"cost_evidence": input_evidence(assets)})
+                    self.store.update_task(task_id, {"cost_evidence": {
+                        **input_evidence(assets), "video_receipts": receipt(assets)}})
                     self.store.update_task(task_id, {"progress": 30})
                     attempted.append(account_id)
                     self.store.update_task(task_id, {"attempted_account_ids": attempted})
@@ -972,10 +974,14 @@ class Service:
 
     @staticmethod
     def public_task(task: dict[str, Any]) -> dict[str, Any]:
-        result = {"id": task["id"], "object": "video", "created_at": task["created_at"],
+        kind = (task.get("normalized") or {}).get("kind", "video")
+        result = {"id": task["id"], "object": kind, "created_at": task["created_at"],
                   "status": task["status"], "model": task["model"], "progress": task["progress"],
-                  "data": [{"type": "video", "url": url} for url in task["result_urls"]],
+                  "data": [{"type": kind, "url": url} for url in task["result_urls"]],
                   "account_id": task.get("account_id")}
+        usage = billing_usage(task)
+        if usage is not None:
+            result["billing_usage"] = usage
         rows = build_observations(task)
         row = rows[-1] if rows else {}
         result["credits_consumed"] = row.get("charged") if row.get("charged") is not None else row.get("quoted")

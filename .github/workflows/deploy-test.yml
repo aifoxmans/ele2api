@@ -29,6 +29,8 @@ jobs:
     timeout-minutes: 35
     outputs:
       image_tag: ${{ github.sha }}
+      digest: ${{ steps.publish.outputs.digest }}
+      image_size: ${{ steps.publish.outputs.image_size }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -54,7 +56,9 @@ jobs:
         with:
           context: .
           file: ./Dockerfile
-          push: true
+          load: true
+          push: false
+          labels: org.opencontainers.image.revision=${{ github.sha }}
           platforms: linux/amd64
           tags: |
             ghcr.io/aifoxmans/ele2api:${{ github.sha }}
@@ -63,6 +67,17 @@ jobs:
           cache-to: type=gha,mode=max
           provenance: false
           sbom: false
+      - name: Publish tested revision on hosted runner
+        id: publish
+        run: |
+          set -euo pipefail
+          repo="$IMAGE_REGISTRY/$IMAGE_NAMESPACE/$IMAGE_NAME"
+          image="$repo:$GITHUB_SHA"
+          docker push "$image"
+          docker push "$repo:pre"
+          digest="$(docker image inspect --format '{{index .RepoDigests 0}}' "$image")"
+          echo "digest=${digest##*@}" >> "$GITHUB_OUTPUT"
+          echo "image_size=$(docker image inspect --format '{{.Size}}' "$image")" >> "$GITHUB_OUTPUT"
 
   deploy:
     needs: build
@@ -70,26 +85,41 @@ jobs:
     timeout-minutes: 40
     env:
       IMAGE_TAG: ${{ needs.build.outputs.image_tag }}
+      IMAGE_DIGEST: ${{ needs.build.outputs.digest }}
+      IMAGE_SIZE: ${{ needs.build.outputs.image_size }}
     steps:
       - uses: actions/checkout@v4
-      - name: Isolate registry credentials
-        run: echo "DOCKER_CONFIG=$RUNNER_TEMP/ele2api-docker-auth" >> "$GITHUB_ENV"
-      - name: Log in to registry with bounded retries
-        shell: bash
+      - name: Isolate registry credentials for this deployment
+        run: echo "DOCKER_CONFIG=$RUNNER_TEMP/ele-registry-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
+      - name: Prepare private short-lived registry authentication
         env:
           GHCR_USERNAME: ${{ secrets.GHCR_USERNAME || github.actor }}
           GHCR_TOKEN: ${{ secrets.GHCR_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
-          set -euo pipefail
-          for attempt in 1 2 3; do
-            if printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GHCR_USERNAME" --password-stdin; then exit 0; fi
-            sleep 5
-          done
-          exit 1
+          python3 - <<'PY'
+          import base64,json,os,pathlib
+          root=pathlib.Path(os.environ['DOCKER_CONFIG'])
+          assert root.resolve().is_relative_to(pathlib.Path(os.environ['RUNNER_TEMP']).resolve())
+          root.mkdir(mode=0o700,exist_ok=False)
+          value=base64.b64encode((os.environ['GHCR_USERNAME']+':'+os.environ['GHCR_TOKEN']).encode()).decode()
+          path=root/'config.json'
+          path.write_text(json.dumps({'auths':{'ghcr.io':{'auth':value}}}))
+          path.chmod(0o600)
+          PY
+      - name: Compare direct and configured proxy then import immutable image
+        run: >-
+          python3 scripts/pull_verified_image.py
+          --image "$IMAGE_REGISTRY/$IMAGE_NAMESPACE/$IMAGE_NAME:${GITHUB_SHA}"
+          --digest "$IMAGE_DIGEST"
+          --image-size "$IMAGE_SIZE"
+          --deploy-path "$DEPLOY_PATH"
       - name: Pull image and restart persisted service
         run: bash scripts/deploy_pre.sh
-      - name: Configure Cloudflared ingress
-        run: bash scripts/cloudflared_pre.sh
+      - name: Configure Cloudflared ingress only if missing
+        run: |
+          if ! curl --noproxy '*' -fsS --retry 2 --max-time 10 "https://${ELE2API_HOSTNAME}/health" >/dev/null; then
+            bash scripts/cloudflared_pre.sh
+          fi
       - name: Verify public endpoint
         shell: bash
         run: |
@@ -99,3 +129,15 @@ jobs:
             sleep 5
           done
           exit 1
+      - name: Remove only this job's registry credentials
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import os,pathlib
+          root=pathlib.Path(os.environ['DOCKER_CONFIG'])
+          assert root.resolve().is_relative_to(pathlib.Path(os.environ['RUNNER_TEMP']).resolve())
+          if root.exists():
+            assert not root.is_symlink() and root.name.startswith('ele-registry-')
+            (root/'config.json').unlink(missing_ok=True)
+            root.rmdir()
+          PY

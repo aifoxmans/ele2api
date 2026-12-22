@@ -265,7 +265,10 @@ def _uploaded_reference(record: dict[str, Any], filename: str, kind: str, size: 
     if not isinstance(url, str) or not url.startswith("https://"):
         raise MediaError("ElevenLabs upload returned no HTTPS material URL")
     metadata = record.get("file_properties") or {}
-    duration = float(metadata.get("duration_secs") or 0)
+    raw_duration = metadata.get("duration_secs")
+    if kind in {"videos", "audios"} and isinstance(raw_duration, bool):
+        raise MediaError("invalid material duration")
+    duration = float(raw_duration or 0)
     return {"asset_id": asset_id, "content_asset_id": asset_id,
             "name": filename, "url": url, "thumbnailUrl": record.get("thumbnail_url") or "",
             "width": int(metadata.get("width") or 0), "height": int(metadata.get("height") or 0),

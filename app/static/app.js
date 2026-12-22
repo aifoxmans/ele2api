@@ -50,7 +50,7 @@ function renderAccounts() {
 
 function mediaFromTask(task) {
   const inputs = Array.isArray(task.media_inputs) ? task.media_inputs.map((item) => ({ ...item, result: false })) : [];
-  const results = (task.result_urls || []).map((url, index) => ({ kind: "video", label: `结果${index + 1}`, url, result: true })); return [...inputs, ...results];
+  const results = (task.result_urls || []).map((url, index) => ({ kind: task.normalized?.kind || "video", label: `结果${index + 1}`, url, result: true })); return [...inputs, ...results];
 }
 function taskSpec(task) { const request = task.normalized || task.request || {}; return [task.model, request.duration ? `${request.duration}S` : "", request.resolution, request.aspect_ratio, request.effective_aspect_ratio === "auto" ? "实际跟随素材" : "", request.fixed_reference_video ? "默认视2s" : ""].filter(Boolean).join(" · "); }
 
@@ -66,7 +66,7 @@ function costObservationCell(task) {
 function renderTasks() {
   const items = state.tasks.slice(0, 20); $("#tasksBody").innerHTML = items.map((task) => {
     const media = mediaFromTask(task); const inputs = media.filter((item) => !item.result); const results = media.filter((item) => item.result);
-    const result = ["failed", "expired", "submission_unknown"].includes(task.status) ? `<span class="error-stack"><span class="error-public" title="${escapeHtml(failureMessage(task))}">响应：${escapeHtml(failureMessage(task))}</span><span class="error-upstream" title="${escapeHtml(task.error_message)}">上游：${escapeHtml(task.error_message || "未知错误")}</span></span>` : `<span class="result-links">${results.map((item) => `<a href="${escapeHtml(item.url)}" target="_blank">视${results.length > 1 ? results.indexOf(item) + 1 : ""}</a>`).join("")}</span>`;
+    const result = ["failed", "expired", "submission_unknown"].includes(task.status) ? `<span class="error-stack"><span class="error-public" title="${escapeHtml(failureMessage(task))}">响应：${escapeHtml(failureMessage(task))}</span><span class="error-upstream" title="${escapeHtml(task.error_message)}">上游：${escapeHtml(task.error_message || "未知错误")}</span></span>` : `<span class="result-links">${results.map((item) => `<a href="${escapeHtml(item.url)}" target="_blank">${item.kind === "image" ? "图" : "视"}${results.length > 1 ? results.indexOf(item) + 1 : ""}</a>`).join("")}</span>`;
     return `<tr><td><button class="cell-title link-button mono" data-action="detail" data-id="${escapeHtml(task.id)}">${escapeHtml(task.id.slice(0, 20))}</button><span class="cell-sub mono">${escapeHtml((task.channel || "待分配").toUpperCase())}${task.account_id ? ` · #${task.account_id} · ${escapeHtml(task.account_name || "")}` : ""}</span></td>
       <td class="prompt-cell"><span class="cell-title" title="${escapeHtml(task.prompt)}">${escapeHtml(task.prompt || "-")}</span><span class="task-meta-line"><span class="task-spec">${escapeHtml(taskSpec(task))}</span>${inputs.length ? `<span class="media-text">${inputs.map((item, index) => inputMediaControl(item, index, task.id)).join(" ")}</span>` : ""}</span></td><td class="task-cost-column">${costObservationCell(task)}</td>
       <td>${badge(task.status)}</td><td><div class="progress-stack"><span class="progress-value"><b class="mono">${task.progress || 0}%</b><span class="progress-track"><i style="width:${Math.min(Number(task.progress || 0), 100)}%"></i></span></span><span class="elapsed">${terminal.has(task.status) ? "耗时" : "已用"} ${elapsed(task)}</span></div></td>
@@ -79,7 +79,7 @@ function renderTasks() {
 function defaultPayload() {
   const model = state.models.find((item) => item.id === state.selectedModel) || state.models[0] || {};
   const capabilities = model.capabilities || {}; const limits = capabilities.media_limits || {};
-  const payload = { model: model.id || state.selectedModel, prompt: "A blue bird on a branch, slow camera push.", duration: 4, resolution: (capabilities.resolutions || ["720p"])[0], aspect_ratio: "16:9", background: true };
+  const payload = { model: model.id || state.selectedModel, prompt: "A blue bird on a branch, slow camera push.", duration: capabilities.durations?.[0], resolution: model.meta?.actual_default_resolution || undefined, aspect_ratio: capabilities.aspect_ratios?.includes("16:9") ? "16:9" : capabilities.aspect_ratios?.[0], background: true };
   if (limits.images > 0) payload.image_urls = [];
   if (limits.videos > 0) payload.video_urls = [];
   if (limits.audios > 0) payload.audio_urls = [];
@@ -97,7 +97,7 @@ function validateJson() { try { JSON.parse($("#requestJson").value); $("#jsonVal
 
 function callerResponse(task) {
   if (task.caller_response && typeof task.caller_response === "object" && !Array.isArray(task.caller_response)) return task.caller_response;
-  const value = { id: task.id, object: "video", created_at: task.created_at, model: task.model, status: task.status, progress: task.progress, data: (task.result_urls || []).map((url) => ({ type: "video", url })), account_id: task.account_id ?? null };
+  const value = { id: task.id, object: task.normalized?.kind || "video", created_at: task.created_at, model: task.model, status: task.status, progress: task.progress, data: (task.result_urls || []).map((url) => ({ type: task.normalized?.kind || "video", url })), account_id: task.account_id ?? null };
   if ((terminal.has(task.status) || task.status === "submission_unknown") && task.status !== "succeeded") value.error = task.public_error || { code: task.error_code, message: failureMessage(task) };
   return value;
 }

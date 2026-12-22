@@ -20,7 +20,25 @@ class ModelSpec:
     supported: bool = True
 
     @property
+    def image(self) -> bool:
+        return self.family in IMAGE_RATIOS
+
+    @property
+    def fixed(self) -> bool:
+        return self.id.endswith(("-1080p", "-480p", "-540p", "-4k", "-preview", "-768p", "-360p", "-draft"))
+
+    @property
+    def durations(self) -> list[int]:
+        if self.image:
+            return []
+        if self.family == "magi":
+            return [4, 5, 10, 15, 20, 30]
+        return list(range(self.min_duration, self.max_duration + 1))
+
+    @property
     def limits(self) -> dict[str, int]:
+        if self.family in VARIANTS:
+            return dict(zip(("images", "videos", "audios"), VARIANTS[self.family].limits))
         return dict({"2.0": {"images": 9, "videos": 3, "audios": 3},
                      "2.5": {"images": 30, "videos": 10, "audios": 10},
                      "wan": {"images": 10, "videos": 5, "audios": 5},
@@ -30,22 +48,30 @@ class ModelSpec:
 
     @property
     def max_duration(self) -> int:
+        if self.family in VARIANTS:
+            return VARIANTS[self.family].max_duration
         return {"2.0": 15, "2.5": 30, "wan": 30, "minimax": 15, "kling": 30, "vidu": 16}[self.family]
 
     @property
     def min_duration(self) -> int:
+        if self.family in VARIANTS:
+            return VARIANTS[self.family].min_duration
         return {"wan": 2, "kling": 3, "vidu": 3, "minimax": 5}.get(self.family, 4)
 
     @property
     def resolutions(self) -> tuple[str, ...]:
+        if self.family in VARIANTS:
+            return VARIANTS[self.family].resolutions
         if self.family == "2.0":
             return ("480p", "720p") if self.upstream_model.endswith(("-fast", "-mini")) else ("480p", "720p", "1080p", "4k")
-        return {"2.5": ("480p", "720p", "1080p"), "wan": ("480p", "720p", "1080p"),
+        return {"2.5": ("480p", "720p", "1080p", "4k"), "wan": ("480p", "720p", "1080p"),
                 "minimax": ("480p", "768p", "2k", "4k"), "kling": ("720p", "1080p"),
                 "vidu": ("540p", "720p", "1080p", "2k", "4k")}[self.family]
 
     @property
     def ratios(self) -> set[str]:
+        if self.family in VARIANTS:
+            return VARIANTS[self.family].ratios
         if self.family == "kling":
             return {"21:9", "16:9", "1:1", "9:16"}
         if self.family == "vidu":
@@ -56,8 +82,18 @@ class ModelSpec:
 
     @property
     def material_constraints(self) -> dict[str, Any]:
-        if self.family in {"2.0", "2.5"}:
-            maximum = 30.1 if self.family == "2.5" else 15.1
+        if self.family in {"happy", "magi"}:
+            maximum = self.max_duration
+            return {k: {"min_duration": 2, "max_duration": maximum, "max_total_duration": maximum}
+                    for k in ("videos", "audios")}
+        if self.family in {"muse", "muse_edit", "muse_extend"}:
+            return {"audios": {"max_duration": 30}, "videos": {"min_duration": 4, "max_total_duration": 30}}
+        if self.family in {"flux", "omni", "omni_draft", "banana3"}:
+            return {"videos": {"max_duration": {"flux": 15, "banana3": 60.1}.get(self.family, 10.1)}}
+        if self.family == "kling_flash":
+            return MODELS["kling-4.0"].material_constraints
+        if self.family in {"2.0", "2.5", "sd26", "sd26flash", "sd25flash", "sd25draft"}:
+            maximum = 15.1 if self.family == "2.0" else 30.1
             # Seedance requires each audio clip to be at least two seconds:
             # https://docs.volcengine.com/docs/ark/create-video-generation-task-api?lang=zh
             return {"videos": {"max_duration": maximum, "min_total_duration": 2, "max_total_duration": maximum},
@@ -95,6 +131,169 @@ MODELS = {spec.id: spec for spec in (
 )}
 
 RATIOS = {"16:9", "9:16", "1:1", "4:3", "3:4", "21:9"}
+PHOTO = RATIOS | {"3:2", "5:4", "4:5", "2:3"}
+RECRAFT = (PHOTO - {"21:9"}) | {"2:1", "14:10", "10:14", "6:10", "1:2"}
+WIDE = PHOTO | {"8:1", "4:1", "1:4", "1:8"}
+IMAGE_RATIOS = {"gpt": PHOTO | {"3:1", "2:1", "1:2", "1:3"}, "banana3": WIDE, "banana21": WIDE,
+                "flux_image": PHOTO | {"2:1", "7:5", "5:7", "1:2"}, "muse_image": PHOTO,
+                "seedream": RATIOS - {"21:9"}, "seedream_pro": RATIOS - {"21:9"},
+                "krea": PHOTO, "banana_lite": PHOTO, "upscale": {"auto"},
+                "recraft": RECRAFT, "recraft_flash": RECRAFT, "vector": RECRAFT - {"16:9", "9:16"},
+                "ideogram": (PHOTO - {"21:9"}) | {"2:1", "16:10", "10:16", "1:2"}}
+
+
+@dataclass(frozen=True)
+class Variant:
+    resolutions: tuple[str, ...]
+    limits: tuple[int, int, int]
+    min_duration: int
+    max_duration: int
+    prompt_limit: int
+    ratios: set[str]
+
+
+def video(tiers, limits, minimum, maximum, prompt, ratios=RATIOS):
+    return Variant(tuple(tiers.split()), limits, minimum, maximum, prompt, ratios)
+
+
+VARIANTS = {
+    "sd26": video("720p 1080p 4k", (30, 10, 10), 4, 30, 12000),
+    "sd26flash": video("720p 1080p", (10, 5, 5), 4, 30, 12000),
+    "sd25flash": video("720p 480p", (10, 5, 5), 4, 30, 12000),
+    "sd25draft": video("480p", (30, 10, 10), 4, 30, 12000),
+    "happy": video("720p 480p 1080p", (50, 10, 10), 2, 45, 20000),
+    "kling_flash": video("720p", (10, 5, 0), 3, 20, 2500, {"21:9", "16:9", "1:1", "9:16"}),
+    "kling_preview": video("1080p", (2, 0, 0), 3, 45, 22000),
+    "kling_draft": video("480p", (2, 0, 0), 3, 45, 22000),
+    "magi": video("1080p", (10, 5, 5), 4, 30, 15000),
+    "muse": video("720p", (20, 0, 5), 4, 30, 9964),
+    "muse_edit": video("720p", (20, 5, 5), 4, 30, 10000),
+    "muse_extend": video("720p", (20, 1, 5), 4, 30, 10000),
+    "flux": video("720p 1080p", (2, 1, 0), 5, 20, 10000, RATIOS | {"2:1"}),
+    "flux_max": video("720p 1080p", (2, 0, 0), 5, 20, 10000, RATIOS | {"2:1"}),
+    "omni": video("720p 1080p 4k", (10, 3, 0), 3, 15, 10000, {"16:9", "9:16"}),
+    "omni_draft": video("360p", (10, 3, 0), 3, 15, 10000, {"16:9", "9:16"}),
+}
+for family, ratios in IMAGE_RATIOS.items():
+    tiers = {"banana3": ("1K", "2K", "4K", "8K"), "seedream": ("2K", "1K", "1.5K", "3K"),
+             "krea": ("1K", "2K"), "recraft": ("1K", "2K"), "recraft_flash": (), "vector": (),
+             "seedream_pro": ("2K", "1K"), "upscale": ("2K", "4K", "8K"), "banana_lite": ("1K",),
+             "muse_image": ()}.get(family, ("1K", "2K", "4K"))
+    images = {"krea": 8, "ideogram": 5, "recraft": 0, "recraft_flash": 0, "vector": 0,
+              "upscale": 1}.get(family, 14 if family.startswith("banana") else 10)
+    prompt_limit = {"krea": 5000, "ideogram": 10000, "recraft": 10000, "recraft_flash": 10000,
+                    "vector": 10000}.get(family, 32000)
+    VARIANTS[family] = Variant(tiers, (images, int(family == "banana3"), 0), 0, 0, prompt_limit, ratios)
+
+
+def register(name: str, upstream: str, family: str):
+    tiers = VARIANTS[family].resolutions if family in VARIANTS else MODELS["wan-3.0"].resolutions
+    default = "720p" if family == "wan" else (tiers[0] if tiers else "")
+    MODELS[name] = ModelSpec(name, upstream, default, family)
+    if name != upstream:
+        MODELS[upstream] = ModelSpec(upstream, upstream, default, family)
+    if not MODELS[name].image and not MODELS[name].fixed:
+        for tier in tiers:
+            if tier != default:
+                alias = f"{name}-{tier}"
+                MODELS[alias] = ModelSpec(alias, upstream, tier, family)
+
+
+MODELS["sd-2-5-4k"] = ModelSpec("sd-2-5-4k", "bytedance-seedance-v2.5-us", "4k", "2.5")
+register("sd-2-5-480p-draft", "bytedance-seedance-v2.5-draft", "sd25draft")
+register("sd-2-5-flash", "bytedance-seedance-v2.5-flash", "sd25flash")
+register("sd-2-6", "bytedance-seedance-v2.6", "sd26")
+register("sd-2-6-flash", "bytedance-seedance-v2.6-flash", "sd26flash")
+register("happywan", "happy-wan", "happy")
+register("wan-3.0-prime", "wan-3.0-prime", "wan")
+register("kling-4.0-flash", "kling-4-flash", "kling_flash")
+register("kling-pre-4.5-480p", "kling-4.5-preview-draft", "kling_draft")
+register("kling-pre-4.5-1080p", "kling-4.5-preview", "kling_preview")
+register("magi-2", "magi-2", "magi")
+register("magi-2-1080p", "magi-2", "magi")
+register("muse-video-2", "muse-video-2", "muse")
+register("muse-video-2-extend", "muse-video-2-extend", "muse_extend")
+register("muse-video-2-edit", "muse-video-2-edit", "muse_edit")
+register("flux-3-video", "flux-3-video", "flux")
+register("flux-3-max-video", "flux-3-max-video", "flux_max")
+register("gemini-omni-1.2-flash", "gemini-omni-1.2-flash", "omni")
+register("gemini-omni-1.2-flash-360p", "gemini-omni-1.2-flash-draft", "omni_draft")
+for version in ("2.5", "2.6"):
+    for style in ("sunburst", "flare"):
+        model = f"gpt-image-{version}-{style}"
+        register(model, model, "gpt")
+register("nano-banana-3", "gemini-nano-banana-3", "banana3")
+register("nano-banana-2.1", "gemini-nano-banana-2.1", "banana21")
+register("seedream-5.5", "bytedance-seedream-5.5", "seedream")
+register("flux-3-image", "flux-3-image", "flux_image")
+register("muse-image-2", "muse-image-2", "muse_image")
+register("krea-3", "krea-3", "krea")
+register("ideogram-4.6", "ideogram-4.6", "ideogram")
+register("nano-banana-3-upscale", "gemini-nano-banana-3-upscale", "upscale")
+register("nano-banana-2-lite", "gemini-3.1-flash-lite-image", "banana_lite")
+register("seedream-5-pro", "bytedance-seedream-5-pro", "seedream_pro")
+register("bytedance-seedream-5-pro-us", "bytedance-seedream-5-pro-us", "seedream_pro")
+register("recraft-v4.1", "recraft-v4.1", "recraft")
+register("recraft-v4.1-flash", "recraft-v4.1-flash", "recraft_flash")
+register("recraft-v4.1-pro-vector", "recraft-v4.1-pro-vector", "vector")
+
+FOLLOW_INPUT = {"2.5", "sd26", "sd26flash", "sd25flash", "sd25draft"}
+FRAME_ONLY = {"flux", "flux_max", "kling_preview", "kling_draft"}
+NO_AUDIO_SWITCH = {"kling", "minimax", "kling_flash", "kling_preview", "kling_draft",
+                   "muse", "muse_edit", "muse_extend", "omni", "omni_draft"}
+
+
+def allowed_ratios(spec: ModelSpec) -> set[str]:
+    if spec.family in {"muse_edit", "muse_extend"}:
+        return {"auto"}
+    return spec.ratios if spec.image or spec.family == "magi" else spec.ratios | {"auto"}
+
+
+def image_parameters(body, spec, images, resolution):
+    options = {}
+    if any(key in body for key in ("duration", "seconds", "generate_audio", "seed", "enable_audio")):
+        raise ValueError("unsupported image parameter")
+    if body.get("response_format", "url") != "url" or body.get("output_format") is not None:
+        raise ValueError("only original image URLs are supported")
+    def choice(key, values, default):
+        value = body.get(key, default)
+        if value not in values:
+            raise ValueError(f"unsupported {key} for {spec.id}")
+        return value
+    if spec.family == "gpt":
+        options["quality"] = choice("quality", ("low", "medium", "high", "xhigh", "max"), "high")
+    elif spec.family == "ideogram":
+        options["quality"] = choice("quality", ("very_low", "low", "medium", "high"), "medium")
+        if resolution == "4K" and options["quality"] == "very_low":
+            raise ValueError("very_low supports at most 2K")
+        if choice("edit_precision", ("standard", "precise"), "standard") == "precise":
+            if not images:
+                raise ValueError("precise edits require an input image")
+            options.update(edit_precision="precise", aspect_ratio="auto")
+    elif "quality" in body:
+        raise ValueError("quality requires GPT Image or Ideogram")
+    if spec.family == "krea":
+        options["mode"] = choice("mode", ("quality", "fast"), "quality")
+        options["reasoning"] = choice("reasoning", ("low", "medium", "high") if images else ("low", "medium"), "medium")
+    if spec.family == "upscale" and len(images) != 1:
+        raise ValueError("upscaling requires one image")
+    if spec.family == "banana3":
+        level = choice("thinking_level", ("minimal", "medium", "high"), "medium")
+        if level != "medium":
+            options["thinking_level"] = level
+    elif "thinking_level" in body:
+        raise ValueError("thinking_level requires Nano Banana 3")
+    bg = body.get("image_background", body["background"] if isinstance(body.get("background"), str) else "auto")
+    if bg not in ("auto", "opaque", "transparent") or (bg != "auto" and spec.family not in {"seedream", "gpt", "banana3", "ideogram"}):
+        raise ValueError("unsupported image background")
+    if bg != "auto" or spec.family in {"seedream", "ideogram"}:
+        options["background"] = "auto" if options.get("edit_precision") else bg
+    if spec.family in {"flux_image", "ideogram"}:
+        options["enhance_prompt"] = body.get("enhance_prompt", True)
+        if not isinstance(options["enhance_prompt"], bool):
+            raise ValueError("enhance_prompt must be a boolean")
+    return options
+
 ALIASES = re.compile(r"(?:(?P<explicit>@)|(?<![A-Za-z0-9_@]))(?P<kind>视频|video|v|视|图片|image|img|图|音频|audio|音)\s*(?P<index>\d+)(?![A-Za-z0-9_])", re.I)
 MEDIA_URL = re.compile(r"https?://[^\s<>\"'\u2018\u2019\u201c\u201d\u3000\u3001\uff0c\u3002\uff1b\uff01\uff1f\uff1a【】（）《》]+", re.I)
 REFERENCE_LABEL = re.compile(
@@ -292,6 +491,13 @@ def normalize_request(body: dict[str, Any], *, strict_prompt_media_references: b
              "videos": _media_list(body, ("video_urls", "videos", "reference_videos", "video_url", "video")),
              "audios": _media_list(body, ("audio_urls", "audios", "reference_audios", "audio_url", "audio"))}
     prompt = str(body.get("prompt") or "").strip()
+    frames = {}
+    for key in ("first_frame", "start_frame", "last_frame", "end_frame"):
+        if key in body:
+            side = "first" if key in ("first_frame", "start_frame") else "last"
+            if side in frames:
+                raise ValueError("duplicate frame")
+            frames[side] = _url(body[key])
     content = body.get("content")
     if isinstance(content, list):
         texts = []
@@ -303,30 +509,49 @@ def normalize_request(body: dict[str, Any], *, strict_prompt_media_references: b
                 texts.append(str(item.get("text") or ""))
             elif kind in {"image_url", "video_url", "audio_url"}:
                 key = {"image_url": "images", "video_url": "videos", "audio_url": "audios"}[kind]
-                media[key].append(_url(item.get(kind)))
+                role = item.get("role")
+                if kind == "image_url" and role in ("first_frame", "last_frame"):
+                    side = role.split("_")[0]
+                    if side in frames:
+                        raise ValueError("duplicate frame")
+                    frames[side] = _url(item.get(kind))
+                else:
+                    media[key].append(_url(item.get(kind)))
             else:
                 raise ValueError(f"unsupported content type: {kind}")
         if not prompt:
             prompt = "\n".join(texts).strip()
-    if not prompt:
+    if not prompt and spec.family != "upscale":
         raise ValueError("prompt is required")
-    if len(prompt) > {"2.5": 12000, "minimax": 7000, "wan": 20000, "kling": 2500}.get(spec.family, 10000):
+    if frames:
+        if spec.image or "first" not in frames or media["images"]:
+            raise ValueError("first frame required without other image references")
+        media["images"] = [frames[k] for k in ("first", "last") if k in frames]
+    limit = {"2.5": 12000, "minimax": 7000, "wan": 20000, "kling": 2500}.get(spec.family, 10000)
+    if len(prompt) > (VARIANTS[spec.family].prompt_limit if spec.family in VARIANTS else limit):
         raise ValueError("prompt exceeds this upstream model's limit")
     _supplement_prompt_media(prompt, media)
-    raw_duration = body.get("duration", body.get("seconds", spec.min_duration))
+    if any(url.lower().startswith("ele2api-internal:") for urls in media.values() for url in urls):
+        raise ValueError("internal media sources are reserved")
+    if frames and len(media["images"]) != len(frames):
+        raise ValueError("frames cannot be combined with image references")
+    default_secs = {"happy": 5, "magi": 5, "omni": 6, "omni_draft": 6}.get(spec.family, spec.min_duration)
+    raw_duration = body.get("duration", body.get("seconds", default_secs))
     if isinstance(raw_duration, bool) or not str(raw_duration).isdigit():
         raise ValueError("duration must be an integer number of seconds")
     duration = int(raw_duration)
-    if not spec.min_duration <= duration <= spec.max_duration:
+    if not spec.image and duration not in spec.durations:
         raise ValueError(f"duration must be {spec.min_duration}–{spec.max_duration} seconds for {name}")
-    ratio = str(body.get("aspect_ratio") or body.get("ratio") or "16:9").lower()
-    if ratio not in spec.ratios | {"auto"}:
+    default_ratio = "auto" if spec.family in {"muse_edit", "muse_extend", "upscale"} else "16:9"
+    ratio = str(body.get("aspect_ratio") or body.get("ratio") or ("1:1" if spec.family == "vector" else default_ratio)).lower()
+    if ratio not in allowed_ratios(spec):
         raise ValueError(f"unsupported aspect ratio for {name}: {ratio}")
     resolution = str(body.get("resolution") or spec.resolution).lower()
-    if resolution not in spec.resolutions:
+    if spec.image:
+        resolution = resolution.upper()
+    if resolution not in (spec.resolutions or ("",)):
         raise ValueError(f"unsupported resolution for {name}: {resolution}")
-    fixed = name.endswith(("-1080p", "-480p", "-540p", "-4k", "-preview", "-768p"))
-    if fixed and resolution != spec.resolution:
+    if spec.fixed and resolution != spec.resolution:
         raise ValueError(f"{name} maps to actual {spec.resolution}; choose another model alias")
     for kind, limit in spec.limits.items():
         if len(media[kind]) > limit:
@@ -336,13 +561,32 @@ def normalize_request(body: dict[str, Any], *, strict_prompt_media_references: b
     if spec.family in {"2.0", "minimax"} and media["audios"] and not (media["images"] or media["videos"]):
         raise ValueError("reference audio requires at least one reference image or video")
     if str(body.get("n", body.get("generate_count", 1))) != "1":
-        raise ValueError("only one video per task is supported")
+        raise ValueError("only one generation per task is supported")
     prompt_references(prompt, media, strict_prompt_media_references=strict_prompt_media_references)
     prompt_reference_counts = {kind: len(items) for kind, items in media.items()}
     has_media = any(media.values())
     if spec.family == "vidu" and not has_media:
         raise ValueError("the observed Vidu Q4 interface requires reference materials")
-    mode = str(body.get("mode") or ("reference_material" if has_media else "t2v"))
+    if spec.image:
+        return {"model": name, "kind": "image", "upstream_model": spec.upstream_model, "family": spec.family,
+                "duration": 0, "resolution": resolution, "aspect_ratio": ratio, "prompt": prompt,
+                "mode": "edit" if has_media else "t2i", "image_parameters": image_parameters(body, spec, media["images"], resolution),
+                "strict_prompt_media_references": strict_prompt_media_references,
+                "material_constraints": spec.material_constraints, "prompt_reference_counts": prompt_reference_counts,
+                "fixed_reference_video": False, **media}
+    if spec.family in {"muse_edit", "muse_extend"} and not media["videos"]:
+        raise ValueError("Muse Video 2 Edit requires video inputs")
+    default_mode = "reference_material" if has_media else "t2v"
+    frames_required = bool(frames or (media["images"] and spec.family in FRAME_ONLY))
+    if frames_required:
+        default_mode = "i2v" if len(media["images"]) == 1 else "i2v_first_last"
+    mode = str(body.get("mode") or default_mode)
+    if frames_required and mode not in {"i2v", "i2v_first_last"}:
+        raise ValueError("this input requires frame mode")
+    if mode in {"i2v", "i2v_first_last"} and spec.family in {"kling_flash", "muse"} and len(media["images"]) > 1:
+        raise ValueError("only a start frame is supported")
+    if spec.family == "muse" and ratio == "auto" and mode not in {"i2v", "i2v_first_last"}:
+        raise ValueError("auto requires a start frame")
     if mode not in {"t2v", "i2v", "i2v_first_last", "reference_images", "reference_material"}:
         raise ValueError(f"unsupported video mode: {mode}")
     if mode == "t2v" and has_media:
@@ -360,18 +604,18 @@ def normalize_request(body: dict[str, Any], *, strict_prompt_media_references: b
         if str(generate_audio).lower() not in {"true", "false"}:
             raise ValueError("generate_audio must be a boolean")
         generate_audio = str(generate_audio).lower() == "true"
-    if spec.family in {"kling", "minimax"} and not generate_audio:
+    if spec.family in NO_AUDIO_SWITCH and not generate_audio:
         raise ValueError(f"{name} does not expose an audio-disable parameter in the observed ElevenLabs interface")
     seed = body.get("seed")
     if seed is not None:
-        if spec.family == "kling" or spec.upstream_model.endswith("-us"):
+        if spec.family in VARIANTS or spec.family == "kling" or spec.upstream_model.endswith("-us"):
             raise ValueError(f"{name} does not expose a seed parameter in the observed ElevenLabs interface")
         if isinstance(seed, bool) or not isinstance(seed, int) or not 0 <= seed <= 4294967295:
             raise ValueError("seed must be an integer between 0 and 4294967295")
     enhance_prompt = body.get("enhance_prompt", True)
     if not isinstance(enhance_prompt, bool):
         raise ValueError("enhance_prompt must be a boolean")
-    fixed_reference_video = spec.family == "2.5" and use_default_reference_video and not media["videos"]
+    fixed_reference_video = spec.family == "2.5" and use_default_reference_video and not media["videos"] and not frames
     default_reference_video = None
     if fixed_reference_video:
         default_ratio = "16:9" if ratio == "auto" else ratio
@@ -380,8 +624,9 @@ def normalize_request(body: dict[str, Any], *, strict_prompt_media_references: b
         default_reference_video = {"url": source, "duration": 2,
                                    "resolution": default_reference_video_resolution, "aspect_ratio": default_ratio}
         mode = "reference_material"
-    effective_aspect_ratio = "auto" if spec.family == "2.5" and (
-        media["videos"] or mode in {"i2v", "i2v_first_last"}) else ratio
+    follows_input = (spec.family in FOLLOW_INPUT and (media["videos"] or mode in {"i2v", "i2v_first_last"})
+                     or spec.family in {"kling_preview", "kling_draft", "kling_flash"} and mode in {"i2v", "i2v_first_last"})
+    effective_aspect_ratio = "auto" if follows_input else ratio
     return {"model": name, "upstream_model": spec.upstream_model, "family": spec.family,
             "duration": duration, "resolution": resolution, "aspect_ratio": ratio,
             "effective_aspect_ratio": effective_aspect_ratio,
@@ -395,14 +640,15 @@ def normalize_request(body: dict[str, Any], *, strict_prompt_media_references: b
 def public_models() -> list[dict[str, Any]]:
     return [{"id": spec.id, "object": "model", "owned_by": "eleapi",
              "meta": {"label": spec.id, "upstream_model": spec.upstream_model,
-                      "actual_default_resolution": spec.resolution, "capability_source": "observed_frontend_schema_and_manual_capture",
+                      "modality": "image" if spec.image else "video", "actual_default_resolution": spec.resolution,
+                      "capability_source": "observed_frontend_schema",
                       "upstream_mapping_observed": spec.supported, "account_access_checked_before_upload": True,
-                      "aspect_ratio_follows_reference_video_or_frame": spec.family == "2.5",
+                      "aspect_ratio_follows_reference_video_or_frame": spec.family in FOLLOW_INPUT,
                       "inferred_alias": bool(spec.inferred_alias), "alias_note": spec.inferred_alias,
                       "combination_generation_verified": False},
-             "capabilities": {} if not spec.supported else {"durations": list(range(spec.min_duration, spec.max_duration + 1)),
-                              "resolutions": [spec.resolution] if spec.id.endswith(("-1080p", "-480p", "-540p", "-4k", "-preview", "-768p")) else list(spec.resolutions),
-                              "aspect_ratios": sorted(spec.ratios | {"auto"}), "media_limits": spec.limits,
+             "capabilities": {} if not spec.supported else {"durations": spec.durations,
+                              "resolutions": [spec.resolution] if spec.fixed else list(spec.resolutions),
+                              "aspect_ratios": sorted(allowed_ratios(spec)), "media_limits": spec.limits,
                               "max_total_references": 12 if spec.family in {"2.0", "minimax"} else None,
                               "material_constraints": spec.material_constraints}}
             for spec in MODELS.values()]

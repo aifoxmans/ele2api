@@ -4,7 +4,7 @@ from app.catalog import MODELS, normalize_request, public_models
 
 
 def test_real_model_ids_and_unobserved_vidu_are_distinguished():
-    assert len(MODELS) == 17
+    assert {"sd-2-6", "happywan", "flux-3-image", "nano-banana-3"} <= MODELS.keys()
     assert normalize_request({"model": "sd-2-0", "prompt": "A sunrise"})["upstream_model"] == "bytedance-seedance-v2-us"
     assert MODELS["sd-2-0-mini"].upstream_model == "bytedance-seedance-v2-mini"
     assert MODELS["minimax-h3-768p"].resolution == "768p"

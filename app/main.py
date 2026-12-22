@@ -13,14 +13,15 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import Body, Cookie, Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Body, Cookie, Depends, FastAPI, Header, HTTPException, Request, WebSocket
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from .browser import BrowserError, CDPBrowser, clear_managed_profile, stop_managed_browser
 from .browser_login import BrowserLoginManager, LoginError
 from .browser_login_api import register_browser_login
-from .catalog import public_models
+from .catalog import MODELS, public_models
+from . import live
 from .cost_reference import install_cost_reference
 from .service import AccountPoolUnavailable, Service
 from .store import ACCOUNT_AUTH_FIELDS, ACCOUNT_SECRET_FIELDS, IdempotencyConflict, Store
@@ -113,7 +114,7 @@ def _task(task_id: str) -> dict[str, Any]:
 
 @app.get("/health")
 def health() -> dict[str, Any]:
-    return {"status": "ok", "service": "ele2api", "models": len(public_models())}
+    return {"status": "ok", "service": "ele2api", "models": len(admin_models()) + len(live.public_models())}
 
 
 @app.get("/login")
@@ -386,12 +387,26 @@ def browser_close(account_id: int) -> dict[str, Any]:
 
 @app.get("/api/models", dependencies=[Depends(admin_auth)])
 def admin_models() -> list[dict[str, Any]]:
-    return public_models()
+    return [m for m in public_models() if m["meta"]["upstream_mapping_observed"]]
 
 
 @app.get("/v1/models", dependencies=[Depends(api_auth)])
 def models() -> dict[str, Any]:
-    return {"object": "list", "data": public_models()}
+    return {"object": "list", "data": admin_models() + live.public_models()}
+
+
+@app.websocket(live.SPEECH)
+@app.websocket(live.TRANSCRIBE)
+@app.websocket("/v1/audio/speech/live")
+@app.websocket("/v1/audio/transcriptions/live")
+async def live_audio(socket: WebSocket):
+    try:
+        api_auth(socket.headers.get("authorization"), socket.headers.get("x-api-key"))
+    except HTTPException:
+        await socket.close(1008, "Invalid gateway credentials")
+        return
+    path = live.SPEECH if socket.url.path in (live.SPEECH, "/v1/audio/speech/live") else live.TRANSCRIBE
+    await live.stream(socket, path)
 
 
 @app.get("/api/model-costs", dependencies=[Depends(admin_auth)])
@@ -441,8 +456,11 @@ def resume_task(task_id: str) -> dict[str, Any]:
 
 @app.get("/api/integration-docs", dependencies=[Depends(admin_auth)])
 def integration_docs() -> PlainTextResponse:
-    models = ", ".join(item["id"] for item in public_models())
+    models = ", ".join(item["id"] for item in public_models() if item["meta"]["upstream_mapping_observed"])
     return PlainTextResponse(f"ELE2API / ELEAPI\n\nPOST /v1/videos\nGET /v1/videos/{{task_id}}\n"
+                             "POST /v1/images/generations and GET /v1/images/{task_id}\n"
+                             "WS /v1/audio/speech/live and /v1/audio/transcriptions/live (requires ELEVENLABS_API_KEY)\n"
+                             "Successful videos may include billing_usage.input_video_seconds (verified or none).\n"
                              "POST /api/v3/contents/generations/tasks\n"
                              "GET /api/v3/contents/generations/tasks/{task_id}\n"
                              f"GET /v1/models\n\nBearer: ELE_API_KEY\n\nModels: {models}\n"
@@ -483,24 +501,47 @@ def _create(body: dict[str, Any], *, idempotency_key: str = "") -> dict[str, Any
     return result
 
 
+@app.post("/v1/images/generations", dependencies=[Depends(api_auth)])
+def create_image(body: dict[str, Any] = Body(...),
+                 idempotency_key: str = Header(default="")) -> dict[str, Any]:
+    spec = MODELS.get(str(body.get("model") or "").strip())
+    if not spec or not spec.image:
+        raise HTTPException(status_code=422, detail="an image model is required")
+    return _create(body, idempotency_key=idempotency_key)
+
+
+@app.get("/v1/images/{task_id}", dependencies=[Depends(api_auth)])
+def get_image(task_id: str) -> dict[str, Any]:
+    task = _task(task_id)
+    if task["normalized"].get("kind") != "image":
+        raise HTTPException(status_code=404, detail="image task not found")
+    return service.public_task(task)
+
+
 @app.post("/v1/videos", dependencies=[Depends(api_auth)])
 @app.post("/v1/videos/generations", dependencies=[Depends(api_auth)])
 @app.post("/api/videos/generate", dependencies=[Depends(api_auth)])
 def create_video(body: dict[str, Any] = Body(...),
                  idempotency_key: str = Header(default="")) -> dict[str, Any]:
+    spec = MODELS.get(str(body.get("model") or "").strip())
+    if spec and spec.image:
+        raise HTTPException(status_code=422, detail="use /v1/images/generations for image models")
     return _create(body, idempotency_key=idempotency_key)
 
 
 @app.get("/v1/videos/{task_id}", dependencies=[Depends(api_auth)])
 @app.get("/api/videos/{task_id}", dependencies=[Depends(api_auth)])
 def get_video(task_id: str) -> dict[str, Any]:
-    return service.public_task(_task(task_id))
+    task = _task(task_id)
+    if task["normalized"].get("kind") == "image":
+        raise HTTPException(status_code=404, detail="video task not found")
+    return service.public_task(task)
 
 
 @app.get("/v1/videos/{task_id}/content", dependencies=[Depends(api_auth)])
 def get_video_content(task_id: str) -> RedirectResponse:
     task = _task(task_id)
-    if task["status"] != "succeeded" or not task["result_urls"]:
+    if task["normalized"].get("kind") == "image" or task["status"] != "succeeded" or not task["result_urls"]:
         raise HTTPException(status_code=409, detail="video is not ready")
     return RedirectResponse(task["result_urls"][0], status_code=307)
 

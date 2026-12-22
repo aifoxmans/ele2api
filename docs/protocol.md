@@ -2,6 +2,16 @@
 
 This document describes the ElevenLabs browser flow recorded on 2026-10-26 and the model schemas in the loaded public frontend. All examples below are synthetic. Recordings, credentials, account identifiers, personal prompts, media URLs, and challenge responses remain outside this repository.
 
+## December 2026 additions
+
+The [Image & Video UI](https://elevenlabs.io/app/image-video) registry in chunk `41_8ipjbtm_ym.js` (SHA-256 `1247b989ebe149c5ef0641da7f86b6ede1317226069b6442129040fade9becca`) supplied the native IDs, input limits, draft mappings and model-specific serializers. All 42 distinct enabled visual IDs occur in that registry. The earlier October capture below documents the original generation flow. No real generation was performed for the December additions.
+
+- Video routes include Seedance 2.6 and Flash, 2.5 Flash, draft and 4K, HappyWan, Wan 3.0 Prime, Kling 4 Flash and 4.5 Preview, MAGI 2, Muse Video 2 including Edit and Extend, FLUX 3 and Max, Gemini Omni Flash 1.2 and draft. For FLUX 3 extension the video goes into `source_video`. Omni with reference video omits duration. Muse editing requires video. Fixed-tier routes omit unsupported switches.
+- Images include GPT Image 2.5 and 2.6 Sunburst and Flare, Nano Banana 3 with separate upscale, 2.1 and 2 Lite, Seedream 5.5 and 5 Pro, FLUX 3 Image, Muse Image 2, Krea 3, Ideogram 4.6 and Recraft 4.1 variants. Use `GET /v1/models` for exact aliases and tier lists. The gateway supports original URLs and a single output per task.
+- Availability varies by workspace, region and feature flags. Check `models-available` before upload and the references and price responses before generation. A quote is separate from a final charge.
+- The successful task receipt compares ordered finalized asset IDs with the submitted request and sums their `file_properties.duration_secs`. The optional Seedance compatibility clip is excluded. Failed tasks, partial evidence and older tasks lacking these receipts have no verified usage.
+- See the [Live audio examples](../README.md#generation-and-live-audio) for authentication and socket formats. Live is independently gated by the official upstream API key.
+
 ## Authentication and account isolation
 
 The website origin is https://elevenlabs.io and the observed regional API origin is https://api.us.elevenlabs.io. API calls use the account's current Firebase ID token in the Authorization bearer header. The browser also sends x-generation-actor: User and x-generation-surface: Image Video.
