@@ -12,9 +12,23 @@ Call `GET /v1/models` with `Authorization: Bearer <ELE_API_KEY>`. Image and vide
 - Connect to `/v1/audio/speech/live?model_id=eleven_v4_turbo&voice_id=VOICE_ID`. Send `{"text":"Hello","flush":true}` and then `{"close_socket":true}`. Read base64 `audio` until `is_final`. For native voice registration and multiple turns use `/v1/text-to-dialogue/stream-input` without the voice query, following the [Live speech guide](https://elevenlabs.io/docs/eleven-api/guides/how-to/websockets/realtime-tdd).
 - Connect to `/v1/audio/transcriptions/live?model_id=scribe_v3_live&audio_format=pcm_16000&commit_strategy=manual` or `/v1/speech-to-text/realtime`. Send `{"message_type":"input_audio_chunk","audio_base_64":"...","sample_rate":16000,"commit":true}` with actual base64 PCM data. Read partial and committed transcripts per the [realtime STT protocol](https://elevenlabs.io/docs/api-reference/speech-to-text/v-1-speech-to-text-realtime).
 
+## Account sync
+
+Send JSON to `POST /api/accounts/sync` over HTTPS. Pass `ELE_ADMIN_TOKEN` in `X-Admin-Token` or as an `Authorization: Bearer` token. Use a trusted server for this integration because the token has full administrative privileges. The generation key, browser login cookie and cost sync key do not grant sync access.
+
+```json
+{"accounts":[{"email":"operator`example.org","password":"<account password>","auto_login":true,"max_concurrency":2}]}
+```
+
+A single account object, a list, or an `accounts` wrapper is accepted. Batches support 1–100 entries. Results include `ok`, `account_id`, `created`, `status` and `login_queued`. Check `failed` and each indexed result on a batch response. Single requests return 401 for authentication failures, 409 for conflicts and 422 for invalid data.
+
+- Match by `name` or case-insensitive `email`. Omitted settings and empty credential strings preserve saved values. Conflicting identities cannot be merged. Supply `proxy_url` or use automatic assignment.
+- `login_email` and `login_password` are also accepted. Password imports normally queue browser login. Set `auto_login` to false for storage only. Repeated requests do not create duplicate accounts or parallel login jobs. Disabled accounts stay disabled unless explicitly enabled.
+- To import an authorized Firebase session use `name` or `email` and the session fields below. The account remains pending until verification. Trigger `POST /api/accounts/{id}/check` with `X-Admin-Token` to verify immediately, or wait for normal maintenance. A saved account may still require interactive verification.
+
 ## Start
 
-Copy `.env.example` to `.env` and set different, random API, administrator, synchronization, and cost synchronization keys. Create the external Docker network `my-shared-net` if it does not already exist, then pull the published image and start the service:
+Copy `.env.example` to `.env` and set different, random API, administrator, and cost synchronization keys. Create the external Docker network `my-shared-net` if it does not already exist, then pull the published image and start the service:
 
 ```sh
 docker compose pull ele2api

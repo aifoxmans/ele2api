@@ -232,6 +232,103 @@ def test_login_queue_capacity_is_enforced_without_dispatching_generation(service
     assert len(service._login_pool.calls) == 2 and service._pool.calls == []
 
 
+@pytest.fixture
+def sync_api(service, monkeypatch):
+    monkeypatch.setenv("ELE_API_KEY", "test-api")
+    monkeypatch.setenv("ELE_ADMIN_TOKEN", "test-admin")
+    monkeypatch.setenv("ELE_DATA_DIR", str(service.store.path.parent / "unused-main"))
+    main = importlib.import_module("app.main")
+    monkeypatch.setattr(main, "service", service)
+    monkeypatch.setattr(main, "API_KEY", "generation-key")
+    monkeypatch.setattr(main, "ADMIN_TOKEN", "admin-secret")
+    return TestClient(main.app)
+
+
+SYNC_PATH = "/api/accounts/sync"
+SYNC_HEADERS = {"X-Admin-Token": "admin-secret"}
+
+
+@pytest.mark.parametrize("headers", [
+    {}, {"X-Admin-Token": "wrong"}, {"X-Api-Key": "generation-key"},
+    {"Authorization": "Bearer generation-key"}, {"X-Admin-Token": "generation-key"},
+])
+def test_sync_rejects_non_admin_before_writing(sync_api, service, headers):
+    body = {"email": "new@example.org", "password": "dummy-secret"}
+    response = sync_api.post(SYNC_PATH, json=body, headers=headers)
+    assert response.status_code == 401 and "dummy-secret" not in response.text
+    assert len(service.store.accounts()) == 1 and not service._login_pool.calls
+
+
+def test_sync_password_aliases_preserve_disabled_and_login_queue(sync_api, service):
+    body = {"email": "Example@EXAMPLE.org", "password": "dummy-secret",
+            "proxy": "socks5://proxy.test:1080", "max_concurrency": 4, "enabled": True}
+    first = sync_api.post(SYNC_PATH, json=body, headers=SYNC_HEADERS)
+    assert first.status_code == 200 and first.json()["created"] and first.json()["login_queued"]
+    account_id = first.json()["account_id"]
+    assert first.json()["status"] == "login_pending"
+    second = sync_api.post(SYNC_PATH, json={**body, "email": "example@example.org"},
+                           headers={"Authorization": "Bearer admin-secret"})
+    assert not second.json()["created"] and second.json()["account_id"] == account_id
+    assert len(service._login_pool.calls) == 1 and len(service.store.accounts()) == 2
+    for secret in ("example.org", "dummy-secret", "proxy.test", "admin-secret"):
+        assert secret not in first.text + second.text
+    changed = sync_api.post(SYNC_PATH, json={**body, "password": "other-secret"}, headers=SYNC_HEADERS)
+    assert changed.status_code == 409 and "other-secret" not in changed.text
+    assert service.store.account(account_id, private=True)["login_password"] == "dummy-secret"
+
+    paused = {"email": "disabled@example.org", "password": "old-secret", "enabled": False}
+    saved = sync_api.post(SYNC_PATH, json=paused, headers=SYNC_HEADERS).json()
+    updated = sync_api.post(SYNC_PATH, json={"email": paused["email"], "password": "new-secret"},
+                            headers=SYNC_HEADERS).json()
+    assert updated["id"] == saved["id"] and not updated["enabled"] and not updated["login_queued"]
+    assert service.store.account(saved["id"], private=True)["login_password"] == "new-secret"
+    assert len(service._login_pool.calls) == 1
+
+
+def test_sync_session_refresh_preserves_fields_and_protects_busy_accounts(sync_api, service):
+    data = {"name": "test-session", "accessToken": "access-secret", "refreshToken": "refresh-secret",
+            "firebaseApiKey": "firebase-secret", "cookie": "cookie-secret", "max_concurrency": 5,
+            "token_expires_at": 1900000000, "priority": 8}
+    first = sync_api.post(SYNC_PATH, json=data, headers=SYNC_HEADERS)
+    assert first.status_code == 200 and first.json()["status"] == "pending"
+    assert not service._login_pool.calls
+    account_id = first.json()["account_id"]
+    original = service.store.account(account_id, private=True)
+    assert original["proxy_url"] and original["access_token"] == "access-secret"
+    assert original["refresh_token"] == "refresh-secret" and original["firebase_api_key"] == "firebase-secret"
+    service.store.update_account(account_id, {"status": "active"})
+    change = {"name": data["name"], "access_token": "new-secret", "refresh_token": ""}
+    service._active[account_id] = 1
+    assert sync_api.post(SYNC_PATH, json=change, headers=SYNC_HEADERS).status_code == 409
+    service._active.clear()
+    assert service.store.account(account_id, private=True)["access_token"] == "access-secret"
+    updated = sync_api.post(SYNC_PATH, json=change, headers={"Authorization": "Bearer admin-secret"})
+    row = service.store.account(account_id, private=True)
+    assert updated.status_code == 200 and not updated.json()["created"] and row["status"] == "pending"
+    assert row["access_token"] == "new-secret" and row["refresh_token"] == "refresh-secret"
+    assert row["max_concurrency"] == 5 and row["priority"] == 8 and row["proxy_url"] == original["proxy_url"]
+    assert "secret" not in first.text + updated.text
+
+
+def test_sync_batch_has_sanitized_independent_receipts(sync_api, service):
+    data = {"accounts": [
+        {"name": "saved", "login_email": "test@example.org", "login_password": "private", "auto_login": False},
+        {"name": "one", "email": "test@example.org", "password": "private"},
+        {"name": "other", "email": "other@example.org", "password": "private", "priority": "private"},
+        {"name": "bad-proxy", "access_token": "private", "proxy_url": "http://u:private@proxy.test:8080"},
+        {"name": "invalid", "access_token": "private", "status": "active"},
+        {"name": "other-session", "access_token": "private", "token_expires_at": "private"},
+    ]}
+    result = sync_api.post(SYNC_PATH, json=data, headers=SYNC_HEADERS)
+    assert result.status_code == 200 and result.json()["count"] == 1 and result.json()["failed"] == 5
+    assert result.json()["results"][1]["status_code"] == 409
+    assert "private" not in result.text and "example.org" not in result.text
+    assert len(service.store.accounts()) == 2 and not service._login_pool.calls
+    assert sync_api.post(SYNC_PATH, json=[{}] * 101, headers=SYNC_HEADERS).status_code == 422
+    assert sync_api.post(SYNC_PATH, json={"accounts": []}, headers=SYNC_HEADERS).status_code == 422
+    assert sync_api.post(SYNC_PATH, json={}, headers=SYNC_HEADERS).status_code == 422
+
+
 def test_batch_login_api_sanitizes_private_fields_and_protects_login_identity(service, monkeypatch):
     monkeypatch.setenv("ELE_API_KEY", "test-api")
     monkeypatch.setenv("ELE_ADMIN_TOKEN", "test-admin")

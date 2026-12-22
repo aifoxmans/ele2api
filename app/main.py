@@ -29,7 +29,6 @@ from .store import ACCOUNT_AUTH_FIELDS, ACCOUNT_SECRET_FIELDS, IdempotencyConfli
 
 API_KEY = os.getenv("ELE_API_KEY", "")
 ADMIN_TOKEN = os.getenv("ELE_ADMIN_TOKEN", "")
-SYNC_TOKEN = os.getenv("ELE_SYNC_TOKEN", "")
 if not API_KEY or not ADMIN_TOKEN:
     raise RuntimeError("ELE_API_KEY and ELE_ADMIN_TOKEN must be configured")
 ADMIN_COOKIE = hmac.new(ADMIN_TOKEN.encode(), b"ele2api-admin-session", hashlib.sha256).hexdigest()
@@ -85,10 +84,11 @@ register_browser_login(app, browser_login, store, admin_auth, ADMIN_COOKIE)
 
 
 def sync_auth(authorization: str | None = Header(default=None),
-              x_api_key: str | None = Header(default=None)) -> None:
-    value = _bearer(authorization, x_api_key)
-    if not any(secrets.compare_digest(value, item) for item in (SYNC_TOKEN, API_KEY) if item):
-        raise HTTPException(status_code=401, detail="invalid sync token")
+              x_admin_token: str | None = Header(default=None)) -> None:
+    # Machine-to-machine account writes require an explicit admin credential.
+    token = x_admin_token if x_admin_token is not None else _bearer(authorization, None)
+    if not token or not secrets.compare_digest(token.encode(), ADMIN_TOKEN.encode()):
+        raise HTTPException(status_code=401, detail="admin token required")
 
 
 def _account(account_id: int, *, private: bool = False) -> dict[str, Any]:
@@ -187,6 +187,35 @@ def add_account(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
         return account
     except (ValueError, TypeError, RuntimeError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.post("/api/accounts/sync", dependencies=[Depends(sync_auth)])
+def sync_accounts(body: Any = Body(default=None)) -> dict[str, Any]:
+    # Validate inside the handler so validation errors cannot echo secret inputs.
+    def sync_one(item: Any) -> dict[str, Any]:
+        try:
+            return service.sync_account(item)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except (BrowserError, RuntimeError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    if isinstance(body, dict) and set(body) == {"accounts"}:
+        body = body["accounts"]
+        if not isinstance(body, list):
+            raise HTTPException(status_code=422, detail="accounts must be a list")
+    if not isinstance(body, list):
+        return sync_one(body)
+    if not 1 <= len(body) <= 100:
+        raise HTTPException(status_code=422, detail="expected 1 to 100 accounts")
+    results = []
+    for index, item in enumerate(body):
+        try:
+            results.append({"index": index, **sync_one(item)})
+        except HTTPException as exc:
+            results.append({"index": index, "ok": False, "status_code": exc.status_code, "detail": exc.detail})
+    count = sum(row["ok"] for row in results)
+    return {"ok": count == len(results), "count": count, "failed": len(results) - count, "results": results}
 
 
 @app.post("/api/accounts/batch-import", dependencies=[Depends(admin_auth)])
@@ -458,6 +487,8 @@ def resume_task(task_id: str) -> dict[str, Any]:
 def integration_docs() -> PlainTextResponse:
     models = ", ".join(item["id"] for item in public_models() if item["meta"]["upstream_mapping_observed"])
     return PlainTextResponse(f"ELE2API / ELEAPI\n\nPOST /v1/videos\nGET /v1/videos/{{task_id}}\n"
+                             "POST /api/accounts/sync requires X-Admin-Token or Bearer ELE_ADMIN_TOKEN.\n"
+                             "Send one account or {\"accounts\":[...]} with email/password or Firebase session fields.\n"
                              "POST /v1/images/generations and GET /v1/images/{task_id}\n"
                              "WS /v1/audio/speech/live and /v1/audio/transcriptions/live (requires ELEVENLABS_API_KEY)\n"
                              "Successful videos may include billing_usage.input_video_seconds (verified or none).\n"

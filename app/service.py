@@ -25,7 +25,7 @@ from .client import AccountModelUnavailable, AccountQuotaRejected, EleClient, El
 from .errors import public_error
 from .media import MediaError
 from .reference_video import REFERENCE_RESOLUTIONS, ensure_reference_video
-from .store import ACCOUNT_AUTH_FIELDS, Store
+from .store import ACCOUNT_AUTH_FIELDS, ACCOUNT_TEXT_SECRETS, Store
 
 
 TERMINAL = {"succeeded", "failed", "expired"}
@@ -264,6 +264,101 @@ class Service:
             if not str(payload.get("proxy_url") or "").strip():
                 raise ValueError("account proxy is required; provide one or enable automatic assignment")
             return self.store.upsert_account(payload)
+
+    @staticmethod
+    def _sync_fields(item: Any) -> dict[str, Any]:
+        if not isinstance(item, dict):
+            raise ValueError("expected an account object")
+        data = dict(item)
+        for alias, field in (("email", "login_email"), ("password", "login_password"), ("proxy", "proxy_url"),
+                             ("accessToken", "access_token"), ("refreshToken", "refresh_token"),
+                             ("firebaseApiKey", "firebase_api_key"), ("userAgent", "user_agent")):
+            if alias in data:
+                if field in data and data[field] != data[alias]:
+                    raise ValueError(f"conflicting values for {field}")
+                data[field] = data.pop(alias)
+        text_fields = {"name", "proxy_url", "project_id", *ACCOUNT_TEXT_SECRETS}
+        if data.keys() - text_fields - {"auto_login", "enabled", "max_concurrency", "priority", "token_expires_at"}:
+            raise ValueError("unsupported account sync field")
+        for field in text_fields & data.keys():
+            if not isinstance(data[field], str):
+                raise ValueError(f"{field} must be a string")
+            if not data[field].strip():
+                data.pop(field)
+        for field in ("enabled", "auto_login"):
+            if field in data and not isinstance(data[field], bool):
+                raise ValueError(f"{field} must be a boolean")
+        if "max_concurrency" in data and (type(data["max_concurrency"]) is not int
+                                          or not 1 <= data["max_concurrency"] <= 50):
+            raise ValueError("max_concurrency must be an integer between 1 and 50")
+        if "proxy_url" in data:
+            try:
+                proxy = urlsplit(data["proxy_url"].strip())
+                if (proxy.scheme not in {"socks5", "http", "https"} or not proxy.hostname or not proxy.port
+                        or proxy.username or proxy.password or proxy.path or proxy.query or proxy.fragment):
+                    raise ValueError
+            except ValueError:
+                raise ValueError("invalid browser proxy URL") from None
+            data["proxy_url"] = data["proxy_url"].strip()
+        return data
+
+    def sync_account(self, item: Any) -> dict[str, Any]:
+        """Upsert by name or login email, serializing retries with account selection."""
+        data = self._sync_fields(item)
+        name = data.get("name", "").strip()
+        email = data.get("login_email", "").strip().casefold()
+        if not (name or email) or (email and not re.fullmatch(r"[^@\s]+@[^@\s]+", email)):
+            raise ValueError("an account name or valid email is required")
+        if email:
+            data["login_email"] = email
+        auto_login = data.pop("auto_login", True)
+        with self._lock:
+            matches = [row for row in self.store.accounts(private=True)
+                       if (name and row["name"] == name) or (email and row["login_email"].strip().casefold() == email)]
+            old = matches[0] if matches else {}
+            if len(matches) > 1 or (email and old.get("login_email") and old["login_email"].strip().casefold() != email):
+                raise RuntimeError("conflicting account identities")
+            data["name"] = old.get("name") or name or "账号-" + uuid.uuid5(uuid.NAMESPACE_URL, email).hex[:10]
+            if old and email:
+                data["login_email"] = old.get("login_email") or email
+            if data.get("login_password") and not (email or old.get("login_email")):
+                raise ValueError("email is required for password login")
+            session = bool(data.get("access_token") or data.get("refresh_token"))
+            if not old and not (session or data.get("login_password")):
+                raise ValueError("provide email and password or an authorized Firebase session")
+            if old:
+                account_id = old["id"]
+                data.setdefault("max_concurrency", old["max_concurrency"])
+                # The login queue temporarily disables the account until verification succeeds.
+                replay = all(value == old[key] or (key == "enabled" and value and self.login_in_progress(account_id))
+                             for key, value in data.items())
+                if replay and not (old["status"] == "pending" and old["enabled"] and auto_login
+                                   and data.get("login_password") and not session):
+                    return self._sync_receipt(self.store.account(account_id), False)
+                if (self._active.get(account_id) or self.login_in_progress(account_id)
+                        or old["status"] in {"login_pending", "logging_in"}
+                        or self.store.unresolved_account_count(account_id)):
+                    raise RuntimeError("account has an active login or unresolved task")
+                self.browser_runtime.assert_idle(account_id)
+                if ("proxy_url" in data and data["proxy_url"] != old["proxy_url"]
+                        and (old["managed_profile"] or old["access_token"] or old["refresh_token"])):
+                    raise RuntimeError("account proxy change requires profile reset")
+            login = (auto_login and data.get("login_password") and not session
+                     and data.get("enabled", old.get("enabled", True)) and old.get("status") != "active")
+            if login and len(self._login_pending) >= MAX_LOGIN_JOBS:
+                raise RuntimeError("automatic login queue is full")
+            account = self.add_account(data)
+            if login:
+                self.queue_account_login(account["id"])
+                account = self.store.account(account["id"])
+            elif session and old and any(data[k] != old[k] for k in ("access_token", "refresh_token") if k in data):
+                account = self.store.update_account(account["id"], {"status": "pending", "last_error": ""})
+            return self._sync_receipt(account, not old)
+
+    def _sync_receipt(self, account: dict[str, Any], created: bool) -> dict[str, Any]:
+        return {"ok": True, "id": account["id"], "account_id": account["id"], "created": created,
+                "enabled": account["enabled"], "status": account["status"],
+                "login_queued": self.login_in_progress(account["id"])}
 
     def login_in_progress(self, account_id: int) -> bool:
         with self._lock:

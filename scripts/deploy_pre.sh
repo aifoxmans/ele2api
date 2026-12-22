@@ -22,7 +22,7 @@ if [ "$(docker inspect -f '{{.State.Running}}' "$DEPLOY_SERVICE" 2>/dev/null || 
 import os, sqlite3
 db = sqlite3.connect('file:' + os.environ.get('ELE_DATA_DIR', '/app/data') + '/ele2api.db?mode=ro', uri=True, timeout=10)
 print(db.execute("SELECT COUNT(*) FROM tasks WHERE status IN ('queued','preparing','submitting','submitted','running')").fetchone()[0]
-      + db.execute("SELECT COUNT(*) FROM accounts WHERE status='logging_in'").fetchone()[0])
+      + db.execute("SELECT COUNT(*) FROM accounts WHERE status IN ('login_pending','logging_in')").fetchone()[0])
 PY
   }
   deadline=$((SECONDS + 1200))
