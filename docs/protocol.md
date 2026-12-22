@@ -187,3 +187,9 @@ The captured account directory marked Seedance 2.0 Mini, Seedance 2.0 Fast, and 
 No Vidu Q4 identifier was found in the captured model directory or inspected frontend model registry. Its requested public names remain explicitly unsupported and have no invented upstream capabilities.
 
 The recording contains completed generations for Seedance 2.0 US, Seedance 2.5 US, and Minimax H3, each with five images, two audio references, and one video reference. Offline reconstruction reproduces their typed prompt parts and submitted model parameters. Frontend capability declarations do not establish successful live generation for every advertised parameter combination or for a region-restricted model.
+
+## Browser readiness and uncertain submissions
+
+The generation page can display an Image & Video introduction after a profile import. Only the exact single-button informational notice is dismissed. An unavailable verification service, an unconfirmed interactive challenge and a failed preflight are distinct from an ambiguous generation POST. For an ordinary untagged prompt the gateway sends a string plus the display document. Bound media still use typed prompt parts.
+
+For a task marked `submission_unknown` without identifiers, the admin task dialog offers **核对上游记录** via `POST /api/tasks/{task_id}/resume`. The gateway queries the original account's latest 30 generations. It requires a unique match on the submission time window, model, parameters, prompt and display document. Overlapping local attempts, incomplete history, duplicate IDs and ambiguous matches prevent recovery. A match resumes status queries only. Missing history does not establish whether the request was charged. Never repeat the generation to check its status.

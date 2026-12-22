@@ -103,8 +103,10 @@ function callerResponse(task) {
 }
 function renderAudit() { const values = { caller_request: state.detail?.caller_request, upstream_request: state.detail?.upstream_request, upstream_response: state.detail?.upstream_response, caller_response: state.detail ? callerResponse(state.detail) : {} }; $("#auditCode").textContent = JSON.stringify(values[state.auditKey] || {}, null, 2); }
 function showDetail(task) {
-  $("#resumeTaskButton").hidden = !["submission_unknown", "expired"].includes(task.status) || !task.run_id || !task.thread_id;
-  state.detail = task; state.auditKey = "caller_request"; $("#detailId").textContent = task.id; $("#detailTitle").textContent = `${task.model} · 视频`;
+  const reconcile = task.status === "submission_unknown" && task.account_id && !task.run_id && !task.thread_id && task.upstream_request?.body;
+  $("#resumeTaskButton").hidden = !reconcile && (!["submission_unknown", "expired"].includes(task.status) || !task.run_id || !task.thread_id);
+  $("#resumeTaskButton").textContent = reconcile ? "核对上游记录" : "恢复查询";
+  state.detail = task; state.auditKey = "caller_request"; $("#detailId").textContent = task.id; $("#detailTitle").textContent = `${task.model} · ${task.normalized?.kind === "image" ? "图片" : "视频"}`;
   const facts = [["状态", task.status], ["进度", `${task.progress || 0}%`], ["耗时", elapsed(task)], ["渠道", (task.channel || "-").toUpperCase()], ["账号", task.account_id ? `#${task.account_id}` : "-"], ["上游任务", task.generation_id || "-"]];
   $("#detailFacts").innerHTML = facts.map(([key, value]) => `<div><span>${key}</span><b title="${escapeHtml(value)}">${escapeHtml(value)}</b></div>`).join(""); $("#detailPrompt").textContent = task.prompt || "-"; $("#detailMeta").textContent = taskSpec(task);
   const media = mediaFromTask(task).filter((item) => !item.result);

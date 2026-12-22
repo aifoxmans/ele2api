@@ -6,6 +6,7 @@ import math
 import re
 import threading
 import time
+import time
 from concurrent.futures import Future
 from typing import Any
 from urllib.parse import urlsplit
@@ -148,6 +149,16 @@ def build_submit_body(normalized: dict[str, Any], assets: dict[str, list[dict[st
                for kind in ("images", "videos", "audios")}
     bound = bind_prompt(normalized["prompt"], assets, sources=sources,
                         strict_prompt_media_references=normalized.get("strict_prompt_media_references", False))
+    # The website sends an ordinary string for untagged prompts. Structured
+    # prompt parts are reserved for actual asset references.
+    parts = bound["prompt"]
+    if normalized["family"] == "upscale":
+        bound = {}
+    elif len(parts) == 1 and parts[0]["type"] == "text":
+        bound["prompt"] = parts[0]["text"]
+        bound["display_prompt"]["content"] = [
+            {"type": "paragraph", **({"content": [{"type": "text", "text": line}]} if line else {})}
+            for line in bound["prompt"].split("\n")]
     return {**bound, "model_id": normalized["upstream_model"], "generations_count": 1,
             "model_parameters": build_video_param(normalized, assets)}
 
@@ -189,8 +200,9 @@ def _price_evidence(value: Any, *, actual: bool = False) -> dict[str, Any]:
 class EleClient:
     def __init__(self, account: dict[str, Any], *, store: Store | None = None):
         self.account = dict(account)
+        self.last_submit_request = None
         self.store = store
-        self.browser = CDPBrowser(int(account["cdp_port"])) if int(account.get("cdp_port") or 0) else None
+        self.browser = CDPBrowser(int(account["cdp_port"]), timeout=120) if int(account.get("cdp_port") or 0) else None
         if self.browser is not None:
             self._save_auth(self.browser.collect_auth())
         if float(self.account.get("token_expires_at") or 0) <= time.time() + 60 and self.account.get("refresh_token"):
@@ -262,7 +274,15 @@ class EleClient:
                         for record in envelopes)
         ambiguous_http = response.status_code >= 500 or response.status_code in {408, 425, 429}
         if generation and (ambiguous_http or uncertain or ((not response.ok or "detail" in value) and received)):
-            raise EleError(f"ElevenLabs generation response is ambiguous (HTTP {response.status_code}); do not resubmit")
+            # Keep only a machine-readable diagnostic. The response body may
+            # contain submitted media, the user's prompt, or access credentials.
+            error = value.get("detail") if isinstance(value.get("detail"), dict) else value
+            reason = str(error.get("status") or error.get("code") or "")
+            diagnostic = f", {reason}" if reason in {
+                "internal_server_error", "model_error", "service_unavailable", "rate_limit_exceeded",
+                "invalid_request", "captcha_required", "invalid_hcaptcha", "quota_exceeded"
+            } else ""
+            raise EleError(f"ElevenLabs generation response is ambiguous (HTTP {response.status_code}{diagnostic}); do not resubmit")
         if not response.ok or "detail" in value:
             detail = value.get("detail") or {}
             if generation and response.ok and not isinstance(detail, (dict, str)):
@@ -388,7 +408,8 @@ class EleClient:
         if not isinstance(token, str) or not token:
             raise BrowserRejected("CAPTCHA_REQUIRED: complete the challenge in the ElevenLabs account browser")
         # Audit payload deliberately excludes the one-use challenge token and all auth headers.
-        self.last_submit_request = {"endpoint": GENERATION, "query": {}, "body": dict(body)}
+        self.last_submit_request = {"endpoint": GENERATION, "query": {}, "body": dict(body),
+                                    "submitted_at": time.time()}
         value = self.request("POST", GENERATION, {**body, "hcaptcha_token": token})
         iterations = value.get("iterations")
         generations = [g for it in iterations or [] if isinstance(it, dict) for g in it.get("generations") or [] if isinstance(g, dict)]
@@ -397,6 +418,47 @@ class EleClient:
             raise EleError("ElevenLabs returned no unambiguous generation ID; do not automatically resubmit")
         return {"run_id": generations[0]["id"], "thread_id": value["id"], "state": "RUNNING",
                 **_price_evidence(quote), "upstream_request": self.last_submit_request}
+
+    def find_generation(self, task: dict[str, Any]) -> tuple[str, str]:
+        """Look for a unique, exact match in the original account's recent history."""
+        audit = task.get("upstream_request") or {}
+        body = audit.get("body") or {}
+        start = audit.get("submitted_at") or task["created_at"]
+        end = task.get("completed_at") or task["updated_at"]
+        if (self.account["id"] != task["account_id"] or audit.get("endpoint") != GENERATION
+                or not body.get("model_id") or body.get("generations_count") != 1
+                or not body.get("model_parameters") or not body.get("prompt")
+                or not body.get("display_prompt") or not 0 <= end - start <= 180):
+            raise ValueError("提交凭据不足，无法自动核对。请在原账号查看生成记录。")
+        history = self.request("GET", GENERATION, params={"per_page": 30}, timeout=(5, 15))
+        rows = history.get("generations")
+        if (not isinstance(rows, list) or not isinstance(history.get("has_more"), bool)
+                or any(not isinstance(row, dict) or type(row.get("created_at_unix")) not in (int, float)
+                       for row in rows)):
+            raise ValueError("上游历史记录不可用，请稍后核对。")
+        if history["has_more"] and not any(row["created_at_unix"] < start - 2 for row in rows):
+            raise ValueError("最近的上游历史未覆盖提交时段，请在原账号核对。")
+        prompt = body["prompt"]
+        if isinstance(prompt, list) and len(prompt) == 1 and prompt[0].get("type") == "text":
+            prompt = prompt[0].get("text")
+        matches = []
+        for row in rows:
+            if not start - 2 <= row["created_at_unix"] <= end + 15 or row.get("model_id") != body["model_id"]:
+                continue
+            actual = row.get("prompt" if isinstance(prompt, str) else "prompt_parts")
+            if actual != prompt or row.get("display_prompt") != body["display_prompt"]:
+                continue
+            params = row.get("model_parameters")
+            if not isinstance(params, dict):
+                continue
+            # History includes null defaults and empty reference arrays omitted on submission.
+            params = {k: v for k, v in params.items() if v is not None and v != []}
+            sent = {k: v for k, v in body["model_parameters"].items() if v is not None and v != []}
+            if params == sent:
+                matches.append((row.get("id"), row.get("generation_session_id")))
+        if len(matches) != 1 or not all(isinstance(v, str) and _VALID_ID.fullmatch(v) for v in matches[0]):
+            raise ValueError("未找到唯一匹配的上游任务，保留待核实状态，未重新提交。")
+        return matches[0]
 
     def poll(self, run_id: str, thread_id: str) -> dict[str, Any]:
         if not _VALID_ID.fullmatch(str(run_id)) or not _VALID_ID.fullmatch(str(thread_id)):

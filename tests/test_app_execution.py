@@ -949,6 +949,10 @@ def test_api_auth_not_accepted_header_and_idempotency(tmp_path, monkeypatch):
     monkeypatch.setenv("ELE_ADMIN_TOKEN", "test-admin")
     monkeypatch.setenv("ELE_DATA_DIR", str(tmp_path))
     main = importlib.import_module("app.main")
+    monkeypatch.setattr(main, "API_KEY", "test-api")
+    monkeypatch.setattr(main, "ADMIN_TOKEN", "test-admin")
+    monkeypatch.setattr(main, "store", Store(str(tmp_path / "auth.db")))
+    monkeypatch.setattr(main, "service", Service(main.store))
     main.service._pool = Queue()
     api = TestClient(main.app)
     assert api.get("/health").json()["service"] == "ele2api"
@@ -976,3 +980,37 @@ def test_api_auth_not_accepted_header_and_idempotency(tmp_path, monkeypatch):
     assert protected.status_code == 409
     assert main.store.account(account["id"], private=True)["cookie"] == "private"
     main.service.stop()
+
+def test_idless_reconciliation_resumes_queries_only(service, monkeypatch):
+    class HistoryClient(Client):
+        def find_generation(self, task):
+            assert not self.account["cdp_port"] and task["account_id"] == 1
+            return "confirmed", "confirmed-session"
+
+        def poll(self, run_id, thread_id):
+            assert (run_id, thread_id) == ("confirmed", "confirmed-session")
+            return {"status": "failed", "error_message": "insufficient credits"}
+
+    monkeypatch.setattr("app.service.EleClient", HistoryClient)
+    task_id = service.create({"model": "muse-image-2", "prompt": "bird"})["id"]
+    service.store.update_task(task_id, {"account_id": 1, "status": "submission_unknown",
+                                       "upstream_request": {"body": {"model_id": "muse-image-2"}}})
+    service.resume(task_id)
+    assert service.store.task(task_id)["upstream_request"]["reconciled"]
+    service._resume_poll(task_id)
+    assert service.store.task(task_id)["status"] == "failed"
+    assert service._pool.calls[-1][0] == service._resume_poll and Client.submissions == 0
+
+
+def test_pre_submit_validation_unavailable_is_not_an_ambiguous_post(service, monkeypatch):
+    class PreflightClient(Client):
+        last_submit_request = None
+
+        def submit(self, *args):
+            raise BrowserError("price service unavailable")
+    monkeypatch.setattr("app.service.EleClient", PreflightClient)
+    task_id = service.create({"model": "muse-image-2", "prompt": "bird"})["id"]
+    service._run(task_id)
+    result = service.store.task(task_id)
+    assert result["status"] == "failed" and result["error_code"] == "GENERATION_PREFLIGHT_FAILED"
+    assert not result["run_id"]

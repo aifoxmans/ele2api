@@ -59,6 +59,7 @@ def test_each_captcha_call_requests_a_fresh_normal_website_challenge(monkeypatch
     browser = CDPBrowser(12345)
     values = iter(['first-normal-website-token', 'second-normal-website-token'])
     expressions = []
+    monkeypatch.setattr(browser, "prepare_generation_page", lambda: None)
     def evaluate(expression, **kwargs):
         expressions.append(expression)
         assert kwargs['await_promise'] is True
@@ -158,3 +159,16 @@ def test_late_browser_session_recovery_must_match_imported_email(monkeypatch):
     monkeypatch.setattr(browser, '_fill_login_field', lambda *args: pytest.fail('wrong recovered identity filled credentials'))
     with pytest.raises(BrowserRejected, match='browser identity differs'):
         browser.login_with_password('person@example.test', 'private-password')
+
+
+def test_image_intro_is_checked_before_verification_and_load_error_is_distinct(monkeypatch):
+    browser = CDPBrowser(12345, timeout=120)
+    calls = []
+    answers = iter(["dismissed", False, {"error": "SDK_NOT_READY"}])
+    monkeypatch.setattr(browser, "evaluate", lambda expression, **kwargs: calls.append(expression) or next(answers))
+    with pytest.raises(BrowserRejected, match="VERIFICATION_SDK_NOT_READY"):
+        browser.hcaptcha_token()
+    assert "Introducing Image & Video" in calls[0] and "Get started" in calls[0]
+    assert "button.click()" in calls[0] and "button.click()" not in calls[1]
+    assert len(calls) == 3
+    assert "未提交" in public_error("UPSTREAM_REJECTED", "CAPTCHA_REQUIRED: website")["message"]

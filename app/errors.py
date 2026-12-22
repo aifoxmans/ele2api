@@ -20,6 +20,15 @@ def public_error(code: str, message: str) -> dict[str, str]:
     if kind in {"UPSTREAM_SUBMIT_OUTCOME_UNKNOWN", "UPSTREAM_TIMEOUT"}:
         public = "提交结果未确认，请核对上游任务，暂勿重复提交~"
         category = "submission_unknown"
+    elif kind == "CAPTCHA_REQUIRED" or (kind == "UPSTREAM_REJECTED" and raw.startswith("captcha_required:")):
+        public = "上游浏览器验证未完成，生成请求未提交，请联系管理员检查账号验证。"
+        category = "provider_unavailable"
+    elif kind in {"VERIFICATION_SDK_NOT_READY", "VERIFICATION_PAGE_UNAVAILABLE", "GENERATION_PAGE_NOT_READY"}:
+        public = "上游验证页面未就绪，生成请求未提交，请稍后重试。"
+        category = "provider_unavailable"
+    elif kind == "GENERATION_PREFLIGHT_FAILED":
+        public = "上游提交前检查失败，生成请求未提交，请稍后重试。"
+        category = "provider_unavailable"
     elif kind == "QUEUE_CANCELLED":
         public = "队列排队服务中断，请稍后再试~"
         category = "provider_unavailable"

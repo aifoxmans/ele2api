@@ -897,9 +897,17 @@ class Service:
                     except (AccountQuotaRejected, AccountModelUnavailable):
                         raise
                     except BrowserRejected as exc:
-                        self._fail(task_id, "UPSTREAM_REJECTED", str(exc))
+                        reason = str(exc).split(":", 1)[0]
+                        if reason in {"CAPTCHA_REQUIRED", "VERIFICATION_SDK_NOT_READY",
+                                      "VERIFICATION_PAGE_UNAVAILABLE", "GENERATION_PAGE_NOT_READY"}:
+                            self._fail(task_id, reason, str(exc))
+                        else:
+                            self._fail(task_id, "UPSTREAM_REJECTED", str(exc))
                         return
                     except BrowserError as exc:
+                        if getattr(client, "last_submit_request", {}) is None:
+                            self._fail(task_id, "GENERATION_PREFLIGHT_FAILED", str(exc))
+                            return
                         self._fail(task_id, "UPSTREAM_SUBMIT_OUTCOME_UNKNOWN",
                                    str(exc) + "; automatic resubmission is disabled")
                         return
@@ -989,6 +997,9 @@ class Service:
             self._poll(task_id, client,
                        time.monotonic() + int(self.settings()["task_timeout_seconds"]))
         except AccountCreditRejected as exc:
+            if (task.get("upstream_request") or {}).get("reconciled"):
+                self._fail(task_id, "INSUFFICIENT_CREDITS", str(exc))
+                return
             attempted = list(task["attempted_account_ids"])
             if int(task["account_id"]) not in attempted:
                 attempted.append(int(task["account_id"]))
@@ -1015,12 +1026,39 @@ class Service:
 
     def resume(self, task_id: str) -> dict[str, Any]:
         """Resume queries for a confirmed upstream job; never repeat generation."""
+        snapshot = self.store.task(task_id)
+        match = None
+        if (snapshot and snapshot["status"] == "submission_unknown" and snapshot["account_id"]
+                and not snapshot["run_id"] and not snapshot["thread_id"]):
+            account_id = snapshot["account_id"]
+            account = self.store.account(account_id, private=True)
+            if not account:
+                raise ValueError("原账号不存在，无法核对。")
+            audit = snapshot.get("upstream_request") or {}
+            start = audit.get("submitted_at") or snapshot["created_at"]
+            end = snapshot.get("completed_at") or snapshot["updated_at"]
+            if self.store.has_account_overlap(account_id, task_id, start - 2, end + 15):
+                raise ValueError("原账号存在时间重叠的任务，请人工核对。")
+            # No browser start, generation POST or network I/O under the scheduler lock.
+            try:
+                client = EleClient({**account, "cdp_port": 0}, store=self.store)
+                try:
+                    match = client.find_generation(snapshot)
+                finally:
+                    client.close()
+            except BrowserError as exc:
+                raise ValueError("原账号历史查询失败，请检查登录状态后重试核对。") from exc
         with self._lock:
             task = self.store.task(task_id)
             if not task:
                 raise KeyError(task_id)
             if task["status"] not in {"submission_unknown", "expired"}:
                 raise ValueError("only interrupted task queries can be resumed")
+            if match:
+                if task != snapshot or self.store.generation_bound(match[0]):
+                    raise ValueError("任务已变化或上游记录已关联，请刷新后核对。")
+                task = self.store.update_task(task_id, {"run_id": match[0], "thread_id": match[1],
+                                                        "upstream_request": {**audit, "reconciled": True}})
             if not task.get("run_id") or not task.get("thread_id") or not task.get("account_id"):
                 raise ValueError("no confirmed upstream task ID; inspect the original account before retrying")
             account = self.store.account(int(task["account_id"]), private=True)

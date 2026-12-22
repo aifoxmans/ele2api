@@ -430,3 +430,44 @@ def test_concurrent_source_preparation_is_singleflight_and_not_cross_account(mon
     assert calls == [1]
     two._upload_input("https://source.example.test/i.png", "images", 2)
     assert calls == [1, 2]
+
+
+def test_untagged_muse_prompt_uses_string_and_display_paragraphs():
+    value = normalized("muse-image-2", prompt="a bird\n\nb", image_urls=[])
+    body = build_submit_body(value, assets(0))
+    assert body["prompt"] == "a bird\n\nb" and len(body["display_prompt"]["content"]) == 3
+    assert body["display_prompt"]["content"][1] == {"type": "paragraph"}
+    assert body["model_parameters"] == {"aspect_ratio": "16:9"}
+
+
+@pytest.mark.parametrize("scenario", ["match", "legacy", "multiple", "prompt", "params", "time", "model", "incomplete"])
+def test_find_generation_uses_get_and_requires_unique_original_evidence(scenario):
+    client = bare_client()
+    body = build_submit_body(normalized("muse-image-2", prompt="bird", image_urls=[]), assets(0))
+    task = {"account_id": 1, "created_at": 100, "completed_at": 110,
+            "upstream_request": {"endpoint": GENERATION, "body": body}}
+    row = {"id": "run", "generation_session_id": "session", "created_at_unix": 107, "model_id": body["model_id"],
+           "prompt": "bird", "display_prompt": body["display_prompt"],
+           "model_parameters": {**body["model_parameters"], "images": []}}
+    if scenario == "legacy":
+        body["prompt"] = [{"type": "text", "text": "bird"}]
+    if scenario == "time":
+        row["created_at_unix"] = 10
+    if scenario == "prompt":
+        row["prompt"] = "different"
+    if scenario == "params":
+        row["model_parameters"]["aspect_ratio"] = "9:16"
+    if scenario == "model":
+        row["model_id"] = "different"
+    rows = [row, {**row, "id": "other"}] if scenario == "multiple" else [row]
+
+    def lookup(method, path, **options):
+        assert method == "GET" and path == GENERATION and options["params"]["per_page"] == 30
+        return {"generations": rows, "has_more": scenario == "incomplete"}
+
+    client.request = lookup
+    if scenario in {"match", "legacy"}:
+        assert client.find_generation(task) == ("run", "session")
+    else:
+        with pytest.raises(ValueError):
+            client.find_generation(task)

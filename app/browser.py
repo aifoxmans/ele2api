@@ -437,6 +437,30 @@ class CDPBrowser:
         self.command("Page.navigate", {"url": BASE + "/app/image-video"})
         return token
 
+    def prepare_generation_page(self) -> None:
+        """Dismiss only the known informational banner on a fresh Image & Video profile."""
+        expression = r'''(()=>{VISIBLE INTRO
+          if(location.origin!=="https://elevenlabs.io" || !location.pathname.startsWith("/app/image-video"))
+            return "other";
+          const root=[...document.querySelectorAll('[role="dialog"],[role="alertdialog"],dialog[open]')]
+            .filter(visible).at(-1);
+          if(!root)return "ready";
+          if(!imageVideoIntro(root))return "blocked";
+          const button=[...root.querySelectorAll("button")].find(b=>visible(b)&&text(b)==="Get started");
+          if(!button || button.disabled || button.getAttribute("aria-disabled")==="true")return "blocked";
+          button.click();
+          return "dismissed";
+        })()'''.replace("VISIBLE", _VISIBLE_DOM).replace("INTRO", _IMAGE_VIDEO_INTRO_DOM)
+        if self.evaluate(expression) == "dismissed":
+            # Wait for the dialog transition. No generic Continue, terms or permission clicks.
+            for _ in range(20):
+                time.sleep(.2)
+                if not self.evaluate(r'''(()=>{VISIBLE INTRO
+                  return [...document.querySelectorAll('[role="dialog"]')].some(r=>visible(r)&&imageVideoIntro(r));
+                })()'''.replace("VISIBLE", _VISIBLE_DOM).replace("INTRO", _IMAGE_VIDEO_INTRO_DOM)):
+                    return
+            raise BrowserRejected("GENERATION_PAGE_NOT_READY: Image & Video introduction is still open")
+
     def hcaptcha_token(self) -> str:
         """Execute the normal website CAPTCHA; challenges remain normal challenges."""
         with _PROCESS_LOCK:
@@ -447,9 +471,9 @@ class CDPBrowser:
             script.src='https://js.hcaptcha.com/1/api.js?render=explicit&recaptchacompat=off';
             document.head.appendChild(script);
           }
-          const deadline=Date.now()+20000;
+          const deadline=Date.now()+Math.min(45000,SDK_BUDGET);
           while(!window.hcaptcha?.render&&Date.now()<deadline)await new Promise(r=>setTimeout(r,200));
-          if(!window.hcaptcha?.render)return {error:'CAPTCHA_REQUIRED'};
+          if(!window.hcaptcha?.render)return {error:'SDK_NOT_READY'};
           try {
             let mount=document.getElementById('__ele_api_captcha');
             if(!mount){mount=document.createElement('div');mount.id='__ele_api_captcha';document.body.appendChild(mount);}
@@ -460,9 +484,18 @@ class CDPBrowser:
             const token=answer?.response||hcaptcha.getResponse(widget);
             return token?{token}:{error:'CAPTCHA_REQUIRED'};
           } catch(_){return {error:'CAPTCHA_REQUIRED'};}
-        })()'''.replace("SITEKEY", json.dumps(GENERATION_SITEKEY))
+        })()'''.replace("SITEKEY", json.dumps(GENERATION_SITEKEY)).replace(
+            "SDK_BUDGET", str(max(1000, int((self.timeout - 65) * 1000))))
         with guard:
-            answer = self.evaluate(expression, await_promise=True)
+            try:
+                self.prepare_generation_page()
+                answer = self.evaluate(expression, await_promise=True)
+            except BrowserRejected:
+                raise
+            except BrowserError as exc:
+                raise BrowserRejected("VERIFICATION_PAGE_UNAVAILABLE: generation was not submitted") from exc
+        if isinstance(answer, dict) and answer.get("error") == "SDK_NOT_READY":
+            raise BrowserRejected("VERIFICATION_SDK_NOT_READY: browser verification service did not load in time")
         token = (answer or {}).get("token") if isinstance(answer, dict) else None
         if not isinstance(token, str) or len(token) < 16:
             raise BrowserRejected("CAPTCHA_REQUIRED: complete the website's normal browser verification")

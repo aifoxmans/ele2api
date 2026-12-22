@@ -412,6 +412,10 @@ class Store:
         with self._connect() as db:
             return int(db.execute("SELECT COUNT(*) FROM tasks WHERE status IN ('queued','preparing','submitted','running')").fetchone()[0])
 
+    def generation_bound(self, run_id: str) -> bool:
+        with self._connect() as db:
+            return bool(db.execute("SELECT 1 FROM tasks WHERE run_id=? LIMIT 1", (run_id,)).fetchone())
+
     def has_account_overlap(self, account_id: int, task_id: str,
                             started_at: float, finished_at: float) -> bool:
         with self._connect() as db:
